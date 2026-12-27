@@ -1,0 +1,113 @@
+import json
+import logging
+import os
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
+logger = logging.getLogger(__name__)
+
+
+def _json_env(name: str, default: dict) -> dict:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        logger.warning("%s 不是合法 JSON，已忽略：%r", name, raw)
+        return default
+    if not isinstance(value, dict):
+        logger.warning("%s 必须是 JSON 对象，已忽略", name)
+        return default
+    return value
+
+
+def _int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+
+
+def _float(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+
+
+def _bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "y", "on")
+
+
+class Config:
+    # 服务监听
+    HOST = os.getenv("HOST", "0.0.0.0")
+    PORT = _int("PORT", 8000)
+
+    # 设备侧：OTA 返回给小智设备的 websocket 地址
+    PUBLIC_WS_URL = os.getenv("PUBLIC_WS_URL", "wss://your-domain.example/xiaozhi/v1/")
+    WS_TOKEN = os.getenv("WS_TOKEN", "")
+    PROTOCOL_VERSION = _int("PROTOCOL_VERSION", 3)
+
+    # 电信星辰 MaaS（天翼云）
+    TELECOM_APP_ID = os.getenv("TELECOM_APP_ID", "")
+    TELECOM_APP_KEY = os.getenv("TELECOM_APP_KEY", "")
+    TELECOM_REGION = os.getenv("TELECOM_REGION", "QG")
+    TELECOM_WS_BASE = os.getenv("TELECOM_WS_BASE", "wss://xirang-openapi.ctyun.cn")
+    TELECOM_ASR_PATH = os.getenv("TELECOM_ASR_PATH","")
+    TELECOM_TTS_PATH = os.getenv("TELECOM_TTS_PATH", "")
+    TELECOM_TTS_VOICE = os.getenv("TELECOM_TTS_VOICE", "cixingnan")
+    TELECOM_TTS_SAMPLE_RATE = _int("TELECOM_TTS_SAMPLE_RATE", 24000)
+    TELECOM_TTS_SPEECH_RATE = _float("TELECOM_TTS_SPEECH_RATE", 1.0)
+    TELECOM_TTS_VOLUME = _int("TELECOM_TTS_VOLUME", 50)
+    TELECOM_AUTH_TTL = _int("TELECOM_AUTH_TTL", 300)
+    # sign = AppID/AppKey 的 teleai-cloud-auth-v1 签名；bearer = Authorization: Bearer <key>
+    TELECOM_AUTH_MODE = os.getenv("TELECOM_AUTH_MODE", "sign").strip().lower()
+    # 两次 TTS 合成之间的最小间隔（秒）。实测服务端连接复用稳定，默认不额外等待
+    TELECOM_TTS_MIN_INTERVAL = _float("TELECOM_TTS_MIN_INTERVAL", 0.0)
+
+    # 滴滴打车智能体：POST JSON，返回文本
+    AGENT_URL = os.getenv("AGENT_URL", "http://127.0.0.1:8100/v1/chat-messages")
+    AGENT_TOKEN = os.getenv("AGENT_TOKEN", "")
+    AGENT_TIMEOUT = _float("AGENT_TIMEOUT", 30.0)
+    # 终端设备没有 GPS，由配置注入定位与城市；定位留空则由智能体在对话里追问
+    AGENT_DEVICE_LOCATION = os.getenv("AGENT_DEVICE_LOCATION", "")
+    AGENT_CITY = os.getenv("AGENT_CITY", "")
+    # sandbox = 体验版 MCP（不产生真实订单），prod = 正式版
+    AGENT_ENV = os.getenv("AGENT_ENV", "sandbox").strip().lower()
+    AGENT_AUTO = _bool("AGENT_AUTO", True)
+    AGENT_DRY_RUN = _bool("AGENT_DRY_RUN", True)
+    AGENT_YES = _bool("AGENT_YES", False)
+
+    # 智能体后端：llm 表示在线对话模型，http 表示自定义 HTTP 接口
+    AGENT_MODE = os.getenv("AGENT_MODE", "llm")
+
+    # 在线聊天模型（OpenAI 兼容接口）
+    CHAT_BASE_URL = os.getenv("CHAT_BASE_URL", "https://api.tokenplus.cn/v1")
+    CHAT_MODEL = os.getenv("CHAT_MODEL", "teleai/xing4.0-29b-a4b")
+    CHAT_API_KEY = os.getenv("CHAT_API_KEY", "")
+    CHAT_TIMEOUT = _float("CHAT_TIMEOUT", 20.0)
+    CHAT_TEMPERATURE = _float("CHAT_TEMPERATURE", 0.6)
+    CHAT_HISTORY_TURNS = _int("CHAT_HISTORY_TURNS", 6)
+    CHAT_SYSTEM_PROMPT_FILE = os.getenv(
+        "CHAT_SYSTEM_PROMPT_FILE",
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "prompts", "didi_agent.md"),
+    )
+    CHAT_SYSTEM_PROMPT = os.getenv("CHAT_SYSTEM_PROMPT", "")
+    # 追加到请求体的厂商私有参数，例如关闭思考：
+    # CHAT_EXTRA_BODY={"chat_template_kwargs":{"enable_thinking":false}}
+    CHAT_EXTRA_BODY = _json_env("CHAT_EXTRA_BODY", {})
+
+    # 本地联调：不调用真实星辰/智能体，用固定文本模拟
+    TELECOM_MOCK = os.getenv("TELECOM_MOCK", "0") == "1"
+    AGENT_MOCK = os.getenv("AGENT_MOCK", "0") == "1"
+    MOCK_ASR_TEXT = os.getenv("MOCK_ASR_TEXT", "我要打车去火车站")
+    MOCK_AGENT_REPLY = os.getenv(
+        "MOCK_AGENT_REPLY", "好的，已为您叫车，司机大约三分钟后到达。"
+    )

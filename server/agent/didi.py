@@ -1,0 +1,284 @@
+"""滴滴打车智能体客户端：对接 Dify 风格 /v1/chat-messages 接口。"""
+
+import json
+import logging
+import re
+from urllib.parse import urlsplit
+
+import httpx
+
+from config import Config
+
+logger = logging.getLogger(__name__)
+
+# 智能体的 answer 里混着终端用的流程日志（[1/7] 起点：…、- 车型：价格），
+# 语音只保留可朗读的内容：车型列表要念出来，品类代码和序号要去掉。
+_STAGE_PREFIX = re.compile(r"^\[\d+/\d+\]\s*")
+_CATEGORY_CODE = re.compile(r"（[^）]*品类代码[^）]*）")
+_COORD = re.compile(r"（\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*）")
+_ITEM_LINE = re.compile(r"^\d+[.、]\s*(?P<name>[^约]+?)\s*约\s*(?P<rest>.+)$")
+
+# trust_env=False：Windows 系统代理会劫持到 127.0.0.1 的请求
+_client = httpx.AsyncClient(timeout=Config.AGENT_TIMEOUT, trust_env=False)
+
+# 本网关的会话 -> 滴滴侧的 conversation_id，多轮对话必须原样带回
+_conversations: dict[str, str] = {}
+# 会话 -> 智能体最近一次返回的流程状态（stage / awaiting_input / order_id / status）
+_states: dict[str, dict] = {}
+
+FAIL_REPLY = "抱歉，叫车服务暂时不可用，请稍后再试。"
+# 智能体对听不清的输入会返回 400，这属于正常对话分支，不能报成"服务不可用"
+RETRY_REPLY = "抱歉，我没听清，请再说一次。"
+
+# 车型列表播报上限：7 档全念实测 126 字 / 24 秒，用户光听报价就要等半分钟，
+# 真正想听的价格还被排在后半段。只念前 5 档，其余用一句提示带过。
+CAR_MODELS = (
+    "惊喜特价", "特惠快车", "滴滴轻享", "六座专车", "出租车", "豪华车", "快车", "专车",
+)
+CAR_MODEL_KEEP = 5
+# 长名优先，避免"特惠快车"里的"快车"被单独匹配出来
+CAR_MODEL_PATTERN = re.compile("|".join(sorted(CAR_MODELS, key=len, reverse=True)))
+# 追问句常黏在最后一个车型后面（"豪华车，90 元请说你要哪种车："），
+# 截断时要把这句话捡回来，否则用户听完列表不知道该干什么。
+CAR_TAIL_HINTS = ("请说你要哪种车", "请问你要哪种车", "想选哪一款", "请选择")
+
+
+def _trim_models(line: str) -> str:
+    """车型报价只保留前几档，避免一次播报二十多秒。"""
+    if "车型" not in line:
+        return line
+    hits = list(CAR_MODEL_PATTERN.finditer(line))
+    if len(hits) <= CAR_MODEL_KEEP:
+        return line
+    cut = hits[CAR_MODEL_KEEP].start()
+    kept = line[:cut].rstrip("，,、 ")
+    dropped = line[cut:]
+    hint = ""
+    for word in CAR_TAIL_HINTS:
+        pos = dropped.find(word)
+        if pos >= 0:
+            hint = dropped[pos:]
+            break
+    trimmed = f"{kept}，其他车型可以说车型名。{hint}"
+    logger.info("报价共 %d 档车型，只播前 %d 档：%s", len(hits), CAR_MODEL_KEEP, trimmed)
+    return trimmed
+
+
+def _trim_model_lines(lines: list[str]) -> list[str]:
+    """车型一档一行的格式（"1. 特惠快车 约 18 元"）按行裁剪。"""
+    picked = [i for i, line in enumerate(lines) if any(line.startswith(n) for n in CAR_MODELS)]
+    if len(picked) <= CAR_MODEL_KEEP:
+        return lines
+    keep = set(picked[:CAR_MODEL_KEEP])
+    last_kept = picked[CAR_MODEL_KEEP - 1]
+    out: list[str] = []
+    for i, line in enumerate(lines):
+        if i in picked and i not in keep:
+            continue
+        out.append(line)
+        if i == last_kept:
+            out.append("其他车型可以说车型名。")
+    logger.info("报价共 %d 档车型（每档一行），只播前 %d 档", len(picked), CAR_MODEL_KEEP)
+    return out
+
+
+def _headers() -> dict[str, str]:
+    headers = {"Content-Type": "application/json"}
+    if Config.AGENT_TOKEN:
+        headers["Authorization"] = f"Bearer {Config.AGENT_TOKEN}"
+    return headers
+
+
+def _inputs() -> dict:
+    inputs: dict = {
+        "env": Config.AGENT_ENV,
+        "auto": Config.AGENT_AUTO,
+        "dry_run": Config.AGENT_DRY_RUN,
+        "yes": Config.AGENT_YES,
+    }
+    if Config.AGENT_DEVICE_LOCATION:
+        inputs["device_location"] = Config.AGENT_DEVICE_LOCATION
+    if Config.AGENT_CITY:
+        inputs["city"] = Config.AGENT_CITY
+    return inputs
+
+
+async def _post(
+    query: str, user: str, conversation_id: str, intent_fp: str = ""
+) -> dict:
+    inputs = _inputs()
+    # 带指纹只是告诉滴滴“这句我已经提前解析过”，它自己还会再校验一次
+    if intent_fp:
+        inputs["intent_fingerprint"] = intent_fp
+    payload = {
+        "query": query,
+        "inputs": inputs,
+        "response_mode": "blocking",
+        "conversation_id": conversation_id,
+        "user": user,
+    }
+    response = await _client.post(
+        Config.AGENT_URL, json=payload, headers=_headers()
+    )
+    if response.status_code == 404:
+        # 滴滴侧会话已过期（服务重启或超时），需要新建会话
+        raise LookupError("滴滴侧会话不存在")
+    response.raise_for_status()
+    return response.json()
+
+
+def _clean(answer: str) -> str:
+    """把终端风格的 answer 转成适合朗读的文本。"""
+    lines: list[str] = []
+    for raw in answer.splitlines():
+        line = _STAGE_PREFIX.sub("", raw.strip())
+        if not line or line.startswith("- "):
+            continue
+        if "预估流程ID" in line:
+            continue
+        line = _COORD.sub("", line)
+        line = _CATEGORY_CODE.sub("", line)
+        item = _ITEM_LINE.match(line)
+        if item:
+            # "1. 特惠快车 约 18 元" -> "特惠快车，18 元"
+            lines.append(f"{item.group('name').strip()}，{item.group('rest').strip()}")
+            continue
+        line = line.replace("（可输入序号、车型名称，或用任何说法描述你的偏好）", "")
+        line = line.replace("请输入你的选择", "请说你要哪种车")
+        if line.startswith("请选择车型"):
+            continue
+        lines.append(_trim_models(line))
+    return "\n".join(_trim_model_lines([line for line in lines if line]))
+
+
+async def ask(text: str, device_id: str, session_id: str, intent_fp: str = "") -> str:
+    """把一句话交给滴滴智能体，返回可以直接朗读的回复。"""
+    if Config.AGENT_MOCK:
+        logger.info("Mock 智能体收到: %s", text)
+        return Config.MOCK_AGENT_REPLY
+
+    user = device_id or "device"
+    conversation_id = _conversations.get(session_id, "")
+    try:
+        try:
+            data = await _post(text, user, conversation_id, intent_fp)
+        except LookupError:
+            _conversations.pop(session_id, None)
+            data = await _post(text, user, "", intent_fp)
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code
+        logger.error("滴滴智能体返回 %s: %s", status, exc.response.text[:300])
+        # 400 = 没听懂这句话，让用户重说，而不是提示服务故障
+        return RETRY_REPLY if status == 400 else FAIL_REPLY
+    except Exception:
+        logger.exception("滴滴智能体调用失败")
+        return FAIL_REPLY
+
+    new_id = (data.get("conversation_id") or "").strip()
+    if new_id:
+        _conversations[session_id] = new_id
+
+    didi = (data.get("metadata") or {}).get("didi") or {}
+    _states[session_id] = didi
+    logger.info(
+        "滴滴智能体: 阶段=%s 待输入=%s 订单=%s 状态=%s",
+        didi.get("stage"),
+        didi.get("awaiting_input"),
+        didi.get("order_id"),
+        didi.get("status"),
+    )
+
+    answer = _clean(data.get("answer") or "")
+    return answer or FAIL_REPLY
+
+
+async def speculate(text: str, device_id: str, session_id: str) -> dict | None:
+    """只让滴滴解析意图、不执行任何动作，返回 {"intent_fp": ..., "action": ...}。
+
+    失败一律返回 None：提前解析只是省时间，不能影响正常链路。
+    """
+    if Config.AGENT_MOCK or Config.AGENT_MODE == "llm":
+        return None
+    conversation_id = _conversations.get(session_id, "")
+    if not conversation_id:
+        # 首轮还没有会话，预解析会让滴滴白建一个会话（还会丢掉订单上下文）
+        return None
+    inputs = _inputs()
+    inputs["speculative"] = True
+    payload = {
+        "query": text,
+        "inputs": inputs,
+        "response_mode": "blocking",
+        "conversation_id": conversation_id,
+        "user": device_id or "device",
+    }
+    try:
+        response = await _client.post(Config.AGENT_URL, json=payload, headers=_headers())
+        response.raise_for_status()
+        data = response.json()
+    except Exception:
+        logger.info("提前解析请求失败：%s", text)
+        return None
+    # 刻意不更新 _states：预解析不带流程状态，写进去会把上一轮的状态冲掉
+    didi = (data.get("metadata") or {}).get("didi") or {}
+    fingerprint = (didi.get("intent_fp") or "").strip()
+    if not fingerprint:
+        return None
+    return {"intent_fp": fingerprint, "action": didi.get("action")}
+
+
+def conversation_id_of(session_id: str) -> str:
+    """本网关会话对应的滴滴 conversation_id（订单在途时订阅事件要用）。"""
+    return _conversations.get(session_id, "")
+
+
+def _events_url(conversation_id: str, user: str, since: int) -> str:
+    parts = urlsplit(Config.AGENT_URL)
+    base = f"{parts.scheme}://{parts.netloc}"
+    return (
+        f"{base}/v1/conversations/{conversation_id}/events"
+        f"?user={user}&since={int(since)}"
+    )
+
+
+async def subscribe_events(
+    conversation_id: str, device_id: str, since: int = 0
+):
+    """订阅滴滴的订单事件流（SSE），逐条产出司机接单/到达等口语文本。
+
+    read=None：这条连接会长期挂着，不能设读超时；连不上由调用方退避重试。
+    """
+    if not conversation_id:
+        return
+    timeout = httpx.Timeout(connect=5.0, read=None, write=10.0, pool=5.0)
+    async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
+        async with client.stream(
+            "GET", _events_url(conversation_id, device_id or "device", since)
+        ) as response:
+            response.raise_for_status()
+            async for line in response.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                raw = line[5:].strip()
+                if not raw:
+                    continue
+                try:
+                    yield json.loads(raw)
+                except ValueError:
+                    continue
+
+
+def last_state(session_id: str) -> dict:
+    """智能体最近一次返回的流程状态；awaiting_input=False 表示这单已经走完。"""
+    return _states.get(session_id) or {}
+
+
+def reset(session_id: str):
+    _conversations.pop(session_id, None)
+    _states.pop(session_id, None)
+
+
+def awaiting_input(session_id: str) -> bool:
+    """上一轮是否停在追问状态：是的话用户这一句通常很短，可以更快收口。"""
+
+    return bool((_states.get(session_id) or {}).get("awaiting_input"))
