@@ -14,6 +14,8 @@ from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 import xiaozhi_protocol as xp
 from agent import reply as agent_reply
 from agent import reset as agent_reset
+from agent.didi import NotUnderstood as AgentNotUnderstood
+import geo
 from agent.didi import awaiting_input as agent_awaiting_input
 from agent.didi import last_state as agent_last_state
 from agent.didi import speculate as agent_speculate
@@ -366,6 +368,11 @@ SILENCE_KEEP_MS = 200
 # 链路断了没法凭空恢复，但至少别让用户漏掉已经报价的内容。
 INTERRUPTED_SPEECH_TTL_SECONDS = 120.0
 _INTERRUPTED_SPEECH: dict[str, tuple[str, float]] = {}
+# 设备 -> 最近一次追问（"请告诉我你的出发位置："这类）。断线重连或智能体没听懂时，
+# 按原话把问题重问一遍，而不是笼统说一句"抱歉，我没听清"。
+PENDING_PROMPT_TTL_SECONDS = 600.0
+PENDING_PROMPT_MAX_CHARS = 80
+_PENDING_PROMPTS: dict[str, tuple[str, float]] = {}
 # 两包合成音频间隔超过这么久，说明是星辰那一侧在憋音频（不是我们发得慢）
 TTS_CHUNK_GAP_WARN = 1.0
 # 相邻两帧 Opus 的下发间隔超过这么久，说明发送端被饿住了
@@ -607,6 +614,10 @@ class DeviceSession:
         self.pending_pcm = bytearray()
         # 缓存里最后一帧的时间，用来丢弃过期音频（过期的补推会被当成新回答）
         self._pending_at = 0.0
+        # 抢话补发保护期：设备本地打断时会先发 abort、紧接着补发播报期攒下的
+        # 最后 1 秒麦克风音频，这批帧会早于 listen start 到达。到这个时间点之前
+        # 不能按“新一轮开始”把 pending 缓存清掉，否则打断时说的话又丢了。
+        self._pending_keep_until = 0.0
         # 上一轮是否在问用户“从哪里出发”
         self._asked_origin = False
         # 重连后是否已经检查过能否接回上一单
@@ -654,6 +665,8 @@ class DeviceSession:
         # 本轮回复已经下发过的各段文字，用于断线后补播
         self._reply_texts: list[str] = []
         self._replay_text = ""
+        # 连续"智能体没听懂"的次数，用来判断流程是不是已经断了
+        self._not_understood_streak = 0
         # 提前解析：中间结果先送一次“只解析、不执行”，终稿指纹一致才复用
         self._spec_text = ""
         self._spec_task: asyncio.Task | None = None
@@ -717,6 +730,21 @@ class DeviceSession:
         self.version = int(hello.get("version") or 1)
         self.device_id = self.device_id or hello.get("client_id", "")
         logger.info("设备已连接: device=%s version=%s", self.device_id, self.version)
+        # 固件在 hello 里带上了 CAT1 的 cereg（tac/ci）与 csq/imei，换算成城市/坐标
+        board = hello.get("board") or {}
+        try:
+            forwarded = self.ws.headers.get("x-forwarded-for", "")
+        except Exception:
+            forwarded = ""
+        if forwarded:
+            # 走反向代理时真实公网 IP 只在 X-Forwarded-For 里
+            client_ip = forwarded.split(",")[0].strip()
+        else:
+            try:
+                client_ip = self.ws.client.host if self.ws.client else ""
+            except Exception:
+                client_ip = ""
+        asyncio.create_task(geo.resolve(self.device_id, board, client_ip))
 
         self.tts = (
             MockTtsClient(Config.TELECOM_TTS_SAMPLE_RATE)
@@ -752,9 +780,11 @@ class DeviceSession:
             return
         if self.asr is not None:
             self.asr.push_pcm(pcm)
-        elif self.listening:
+        elif self.listening or time.monotonic() < self._pending_keep_until:
             # 只保留最新的 1.5 秒。原来缓存满了就不再追加，留下的反而是最早的
             # 那段音频，通道重建后补推时等于把十几秒前的旧话当成新回答。
+            # 设备抢话时会先发 abort、再把打断前的 1 秒补发上来，这批帧在保护
+            # 窗口内即使还没有识别通道也要先收下（否则被打断时说的话直接丢）。
             self.pending_pcm.extend(pcm)
             del self.pending_pcm[:-MAX_PENDING_PCM]
             self._pending_at = time.monotonic()
@@ -953,7 +983,10 @@ class DeviceSession:
         self.listening = True
         self.ended = False
         self.last_activity = time.monotonic()
-        self.pending_pcm.clear()
+        # 设备抢话补发的音频紧跟在 abort 之后到达，可能比这条 listen start 更早，
+        # 已经进了 pending 缓存；保护期内不清，交给识别通道建好后补推。
+        if time.monotonic() >= self._pending_keep_until:
+            self.pending_pcm.clear()
         self.turn_id += 1
         # 用户抢话：停止当前播报。只有真的在播报时才断开 TTS 连接，
         # 正常多轮对话要复用这条连接（星辰新建连接约一半概率被 1002 拒绝）
@@ -996,6 +1029,28 @@ class DeviceSession:
             return ""
         return text
 
+    def _remember_prompt(self, text: str):
+        """记下最近一次追问，断线重连或没听懂时按原话再问一遍。"""
+
+        value = (text or "").strip()
+        if not value or len(value) > PENDING_PROMPT_MAX_CHARS:
+            return
+        if not value.endswith(("：", ":", "？", "?")):
+            return
+        _PENDING_PROMPTS[self.device_id] = (value, time.monotonic())
+
+    def _pending_prompt(self, consume: bool = False) -> str:
+        item = _PENDING_PROMPTS.get(self.device_id)
+        if not item:
+            return ""
+        text, at = item
+        if time.monotonic() - at > PENDING_PROMPT_TTL_SECONDS:
+            _PENDING_PROMPTS.pop(self.device_id, None)
+            return ""
+        if consume:
+            _PENDING_PROMPTS.pop(self.device_id, None)
+        return text
+
     async def _resume_flow_if_any(self):
         """设备重连后把没走完的叫车流程接回来。
 
@@ -1019,8 +1074,17 @@ class DeviceSession:
             await self._start_order_watch()
             await self.tts_queue.put((self.turn_id, "你的订单还在进行中，有司机接单我会告诉你。"))
         elif stage == "awaiting_input" and state.get("awaiting_input"):
-            logger.info("重连恢复：流程停在追问，等用户接着说")
-            await self.tts_queue.put((self.turn_id, "我们接着刚才的叫车，你想选哪种车？"))
+            prompt = self._pending_prompt(consume=True)
+            if prompt:
+                # 断线时最后问的是"你在哪个城市"，用户下一句"我在苏州"就是回答它。
+                # 不把原问题重播出来，用户根本不知道自己该说什么。
+                logger.info("重连恢复：重播上一轮追问「%s」", prompt[:20])
+                await self.tts_queue.put(
+                    (self.turn_id, f"刚才网络断了，我再说一遍。{prompt}")
+                )
+            else:
+                logger.info("重连恢复：流程停在追问，等用户接着说")
+                await self.tts_queue.put((self.turn_id, "我们接着刚才的叫车，你想选哪种车？"))
 
     async def _pause_asr_for_playback(self):
         """进入播报时关掉识别通道。
@@ -1147,6 +1211,10 @@ class DeviceSession:
         self._vad_speaking = False
         self._utterance_has_speech = False
         self._utterance_finalized = False
+        # 设备紧接着会补发打断前 1 秒的预录音频。保护窗口内既不清 pending 缓存，
+        # 也要把这段音频收下来（哪怕设备还没来得及发 listen start），
+        # 识别通道建好后一起补推，否则用户打断时说的那半句就丢了。
+        self._pending_keep_until = time.monotonic() + 3.0
 
     def _drain_tts_queue(self):
         while not self.tts_queue.empty():
@@ -1599,6 +1667,29 @@ class DeviceSession:
                 if pending and not self.abort_event.is_set() and turn == self.turn_id:
                     await self.tts_queue.put((turn, pending))
                     self._last_reply_turn = turn
+                self._not_understood_streak = 0
+            except AgentNotUnderstood:
+                # 滴滴没听懂：上下文丢了，或者用户在答非所问。先按本地记下的上一句
+                # 追问原话重问一次；连着两次都不行就认定流程已断，让用户重说目的地。
+                prompt = self._pending_prompt()
+                if prompt and self._not_understood_streak < 1:
+                    self._not_understood_streak += 1
+                    logger.info("智能体没听懂，重新追问上一句：%s", prompt[:20])
+                    if not self.abort_event.is_set() and turn == self.turn_id:
+                        await self.tts_queue.put((turn, prompt))
+                        self._last_reply_turn = turn
+                else:
+                    logger.info("连续没听懂，丢弃本地流程，让用户重新说目的地")
+                    self._not_understood_streak = 0
+                    agent_reset(self.flow_key)
+                    _FLOW_KEEP_UNTIL.pop(self.flow_key, None)
+                    _PENDING_PROMPTS.pop(self.device_id, None)
+                    self._asked_origin = False
+                    if not self.abort_event.is_set() and turn == self.turn_id:
+                        await self.tts_queue.put(
+                            (turn, "刚才的对话断了，我们重新来：请说帮我叫个车去哪里。")
+                        )
+                        self._last_reply_turn = turn
             except Exception:
                 logger.exception("滴滴打车智能体调用失败")
             finally:
@@ -1694,6 +1785,7 @@ class DeviceSession:
         logger.info("开始播报：%s", text)
         # 记下这一轮到底说了什么：4G 断线时如果正播到一半，重连后要补播
         self._reply_texts.append(text)
+        self._remember_prompt(text)
         # 文字立刻下发：屏幕上的即时反馈越早越好，音频随后按合成进度推
         await self.frame_queue.put(("text", text, turn, playback_id))
         # 预合成缓存：同一句固定话术（"请告诉我你的出发位置"）第二次出现时，
@@ -2168,7 +2260,22 @@ class DeviceSession:
             if text:
                 _INTERRUPTED_SPEECH[self.device_id] = (text, time.monotonic())
                 logger.info("断线时播报未完成，待补播：%s", text[:30])
-        agent_reset(self.flow_key)
+        # 掉线不等于用户放弃这一单：流程还停在追问、或订单在途时保留 conversation_id，
+        # 否则重连后用户接的那句"我在苏州"会变成孤立请求，滴滴只能回 400。
+        state = agent_last_state(self.flow_key)
+        keep = (
+            time.monotonic() < _FLOW_KEEP_UNTIL.get(self.flow_key, 0.0)
+            or state.get("stage") == "ordered"
+            or bool(state.get("awaiting_input"))
+        )
+        if keep:
+            logger.info(
+                "设备断开但叫车流程未结束，保留会话：stage=%s 待输入=%s",
+                state.get("stage"),
+                state.get("awaiting_input"),
+            )
+        else:
+            agent_reset(self.flow_key)
         if self.keepalive_task is not None:
             self.keepalive_task.cancel()
             await asyncio.gather(self.keepalive_task, return_exceptions=True)

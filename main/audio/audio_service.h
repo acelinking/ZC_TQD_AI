@@ -116,6 +116,11 @@ public:
     // 掉线窗口并没有真正关闭。
     void SetUploadPaused(bool paused);
 
+    // 播报期间保留最近 1 秒麦克风音频：用户抢话时连这 1 秒一起补发，
+    // 否则 VAD 确认前的那 250ms 会被丢掉，ASR 只收到半句（"第一个"变成"个"）
+    void AppendPreroll(const std::vector<int16_t>& data);
+    void FlushPrerollToEncodeQueue();
+
     void SetCallbacks(AudioServiceCallbacks& callbacks);
 
     bool PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait = false);
@@ -148,6 +153,12 @@ private:
     std::atomic<int> dropped_audio_frames_{0};
     std::atomic<int> dropped_decode_packets_{0};
     std::atomic<bool> upload_paused_{false};
+
+    // 播报期的预录环：固定 1 秒（16kHz 单声道），优先放 PSRAM
+    static constexpr size_t kPrerollCapacity = 16000;
+    int16_t* preroll_buf_ = nullptr;
+    size_t preroll_write_ = 0;
+    size_t preroll_count_ = 0;
 
     // Audio encode / decode
     TaskHandle_t audio_input_task_handle_ = nullptr;

@@ -1,5 +1,6 @@
 ﻿#include "audio_service.h"
 #include <esp_log.h>
+#include <esp_heap_caps.h>
 #include <cstring>
 #include "freertos/idf_additions.h"
 
@@ -26,6 +27,10 @@ AudioService::AudioService() {
 AudioService::~AudioService() {
     if (event_group_ != nullptr) {
         vEventGroupDelete(event_group_);
+    }
+    if (preroll_buf_ != nullptr) {
+        heap_caps_free(preroll_buf_);
+        preroll_buf_ = nullptr;
     }
 }
 
@@ -54,11 +59,14 @@ void AudioService::Initialize(AudioCodec* codec) {
         // 播报期间基本不上行：4G 上连续发几十秒音频会偶发 Ml307Tcp 发送失败，
         // 失败一次整条 WebSocket 就被断开（日志表现为播报中掉线回待机）。
         // 但"一句话都不发"会让服务端彻底失去打断依据（实测播报期上行帧
-        // 峰值 RMS 只有 12~13，等于全程静音），打断就只能靠设备本地 VAD
-        // 这一条单点链路。所以改成本地 VAD 判定有人说话时才放行：
-        // 用户一开口这几帧就会传上去，服务端能立刻按能量/文本打断；
-        // 没人说话时仍然是 0 上行，掉线窗口没有重新打开。
-        if (upload_paused_ && !voice_detected_) {
+        // 峰值 RMS 只有 12~13，等于全程静音），打断就只能靠设备本地 VAD。
+        //
+        // 只放行 VAD 确认之后产生的帧还不够：WebRTC VAD 要 250ms 才确认有人说话，
+        // 打断时说的那半句（"第一个"）往往只有 300~500ms，等 VAD 确认时
+        // 话头已经丢了，ASR 只收到"个"。所以播报期一帧都不直接发，
+        // 全部攒进预录环，由 CheckBargeIn 确认打断后按顺序整段补发。
+        if (upload_paused_) {
+            AppendPreroll(data);
             return;
         }
         PushTaskToEncodeQueue(kAudioTaskTypeEncodeToSendQueue, std::move(data));
@@ -82,6 +90,18 @@ void AudioService::Initialize(AudioCodec* codec) {
         .skip_unhandled_events = true,
     };
     esp_timer_create(&audio_power_timer_args, &audio_power_timer_);
+
+    // 抢话预录环：1 秒 16 kHz 单声道（32KB）。内部 RAM 已经很紧，
+    // 优先放 PSRAM；PSRAM 不可用时才退回内部 RAM。
+    preroll_buf_ = static_cast<int16_t*>(heap_caps_malloc(
+        kPrerollCapacity * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (preroll_buf_ == nullptr) {
+        preroll_buf_ = static_cast<int16_t*>(
+            heap_caps_malloc(kPrerollCapacity * sizeof(int16_t), MALLOC_CAP_8BIT));
+    }
+    if (preroll_buf_ == nullptr) {
+        ESP_LOGE(TAG, "抢话预录缓冲分配失败，打断时无法补发话头");
+    }
 }
 
 void AudioService::Start() {
@@ -147,6 +167,10 @@ void AudioService::Stop() {
 
 void AudioService::SetUploadPaused(bool paused) {
     upload_paused_ = paused;
+    // 预录环随状态切换清空：进入播报时从零开始攒；
+    // 退出播报（进入聆听）时上一轮的预录已经没用了。
+    preroll_count_ = 0;
+    preroll_write_ = 0;
     if (!paused) {
         return;
     }
@@ -157,6 +181,46 @@ void AudioService::SetUploadPaused(bool paused) {
     audio_encode_queue_.clear();
     audio_send_queue_.clear();
     audio_queue_cv_.notify_all();
+}
+
+void AudioService::AppendPreroll(const std::vector<int16_t>& data) {
+    if (preroll_buf_ == nullptr || data.empty()) {
+        return;
+    }
+    const size_t total = data.size();
+    // 一次就来超过 1 秒（AFE 输出帧不会这么大，防一手）：只留最新的
+    const size_t start = total > kPrerollCapacity ? total - kPrerollCapacity : 0;
+    for (size_t i = start; i < total; ++i) {
+        preroll_buf_[preroll_write_] = data[i];
+        preroll_write_ = (preroll_write_ + 1) % kPrerollCapacity;
+    }
+    preroll_count_ += total - start;
+    if (preroll_count_ > kPrerollCapacity) {
+        preroll_count_ = kPrerollCapacity;
+    }
+}
+
+void AudioService::FlushPrerollToEncodeQueue() {
+    if (preroll_buf_ == nullptr || preroll_count_ == 0) {
+        return;
+    }
+    // 和正常上行帧长保持一致（60ms / 960 样本），服务端按同样的帧长解析
+    const size_t chunk = 16000 * OPUS_FRAME_DURATION_MS / 1000;
+    size_t read = (preroll_write_ + kPrerollCapacity - preroll_count_) % kPrerollCapacity;
+    size_t remaining = preroll_count_;
+    ESP_LOGW(TAG, "抢话补发预录音频 %.0f ms", remaining * 1000.0f / 16000.0f);
+    while (remaining > 0) {
+        size_t take = remaining < chunk ? remaining : chunk;
+        std::vector<int16_t> pcm(take);
+        for (size_t i = 0; i < take; ++i) {
+            pcm[i] = preroll_buf_[(read + i) % kPrerollCapacity];
+        }
+        read = (read + take) % kPrerollCapacity;
+        remaining -= take;
+        PushTaskToEncodeQueue(kAudioTaskTypeEncodeToSendQueue, std::move(pcm));
+    }
+    preroll_count_ = 0;
+    preroll_write_ = 0;
 }
 
 bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples) {

@@ -217,6 +217,12 @@ std::string WebsocketProtocol::GetHelloMessage() {
     cJSON_AddNumberToObject(audio_params, "channels", 1);
     cJSON_AddNumberToObject(audio_params, "frame_duration", OPUS_FRAME_DURATION_MS);
     cJSON_AddItemToObject(root, "audio_params", audio_params);
+    // 带板级信息（含 ML307 的 cereg: tac/ci），服务端据此做基站定位、预填城市
+    auto board_json = Board::GetInstance().GetBoardJson();
+    auto board_obj = cJSON_Parse(board_json.c_str());
+    if (board_obj != nullptr) {
+        cJSON_AddItemToObject(root, "board", board_obj);
+    }
     auto json_str = cJSON_PrintUnformatted(root);
     std::string message(json_str);
     cJSON_free(json_str);

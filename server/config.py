@@ -79,6 +79,10 @@ class Config:
     # 终端设备没有 GPS，由配置注入定位与城市；定位留空则由智能体在对话里追问
     AGENT_DEVICE_LOCATION = os.getenv("AGENT_DEVICE_LOCATION", "")
     AGENT_CITY = os.getenv("AGENT_CITY", "")
+    # 高德 Web 服务 key：用 CAT1 基站（tac/ci）换经纬度；不配则不预填
+    AMAP_KEY = os.getenv("AMAP_KEY", "")
+    # 设备公网 IP 定位兜底，默认关闭：4G 出口 IP 常与实际所在地跨省
+    GEO_ALLOW_IP = _bool("GEO_ALLOW_IP", False)
     # sandbox = 体验版 MCP（不产生真实订单），prod = 正式版
     AGENT_ENV = os.getenv("AGENT_ENV", "sandbox").strip().lower()
     AGENT_AUTO = _bool("AGENT_AUTO", True)

@@ -795,11 +795,16 @@ void Application::CheckBargeIn() {
         return;
     }
     ESP_LOGI(TAG, "播报中用户开口，本地立即打断播报");
-    // 先清掉解码/播放队列里还没播的音频，再切回聆听
+    // 先清掉解码/播放队列里还没播的音频
     audio_service_.ResetDecoder();
-    SetDeviceState(kDeviceStateListening);
-    // 通知服务端作废本轮还没推完的回复
+    // 通知服务端作废本轮还没推完的回复。这一步必须发在补发音频之前：
+    // 服务端要收到 abort 才会把这一轮状态清掉、重新接受设备上行，
+    // 顺序反过来的话补发的那 1 秒会被服务端当成播报期的残留丢掉。
     AbortSpeaking(kAbortReasonWakeWordDetected);
+    // 把播报期攒下的最近 1 秒麦克风音频整段补发：WebRTC VAD 要 250ms 才确认
+    // 有人说话，不补这一段的话用户打断时说的"第一个"到 ASR 只剩一个"个"。
+    audio_service_.FlushPrerollToEncodeQueue();
+    SetDeviceState(kDeviceStateListening);
 }
 
 void Application::SetListeningMode(ListeningMode mode) {

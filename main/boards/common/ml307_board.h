@@ -25,6 +25,14 @@ public:
     virtual AudioCodec* GetAudioCodec() override { return nullptr; }
     virtual std::string GetDeviceStatusJson() override;
     std::string GetIccid() const;
+    // 模组自带 LBS（AT+MLBSLOC，method=40 走中移 OneOs，内置鉴权，不需要 apikey）
+    std::string GetLbsJson();
+    void RefreshLbs();
+
+    bool lbs_valid_ = false;
+    double lbs_lng_ = 0.0;
+    double lbs_lat_ = 0.0;
+    int64_t lbs_at_us_ = 0;
 };
 
 #endif // ML307_BOARD_H

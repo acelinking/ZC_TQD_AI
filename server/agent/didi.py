@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+import geo
 from config import Config
 
 logger = logging.getLogger(__name__)
@@ -29,6 +30,15 @@ _states: dict[str, dict] = {}
 FAIL_REPLY = "抱歉，叫车服务暂时不可用，请稍后再试。"
 # 智能体对听不清的输入会返回 400，这属于正常对话分支，不能报成"服务不可用"
 RETRY_REPLY = "抱歉，我没听清，请再说一次。"
+
+
+class NotUnderstood(RuntimeError):
+    """智能体没能从这句话里认出操作意图（HTTP 400）。
+
+    这和“服务不可用”不是一回事：多半是上下文丢了或者用户在答非所问，
+    网关应该结合本地流程重问上一句，而不是干巴巴播一句“抱歉我没听清”。
+    """
+
 
 # 车型列表播报上限：7 档全念实测 126 字 / 24 秒，用户光听报价就要等半分钟，
 # 真正想听的价格还被排在后半段。只念前 5 档，其余用一句提示带过。
@@ -89,7 +99,7 @@ def _headers() -> dict[str, str]:
     return headers
 
 
-def _inputs() -> dict:
+def _inputs(device_id: str = "") -> dict:
     inputs: dict = {
         "env": Config.AGENT_ENV,
         "auto": Config.AGENT_AUTO,
@@ -98,6 +108,16 @@ def _inputs() -> dict:
     }
     if Config.AGENT_DEVICE_LOCATION:
         inputs["device_location"] = Config.AGENT_DEVICE_LOCATION
+    else:
+        # 设备端用 CAT1 基站/公网 IP 算出来的位置，用来预填起点和城市；
+        # 用户只说目的地时，滴滴会问"您是从这里出发吗"，而不是从头追问
+        info = geo.get(device_id)
+        if info is not None:
+            # 只有基站定位成功才给坐标；IP 定位只预填城市，不能当起点
+            if info.coord:
+                inputs["device_location"] = info.coord
+            if info.city and not Config.AGENT_CITY:
+                inputs["city"] = info.city
     if Config.AGENT_CITY:
         inputs["city"] = Config.AGENT_CITY
     return inputs
@@ -106,7 +126,7 @@ def _inputs() -> dict:
 async def _post(
     query: str, user: str, conversation_id: str, intent_fp: str = ""
 ) -> dict:
-    inputs = _inputs()
+    inputs = _inputs(user)
     # 带指纹只是告诉滴滴“这句我已经提前解析过”，它自己还会再校验一次
     if intent_fp:
         inputs["intent_fingerprint"] = intent_fp
@@ -168,8 +188,10 @@ async def ask(text: str, device_id: str, session_id: str, intent_fp: str = "") -
     except httpx.HTTPStatusError as exc:
         status = exc.response.status_code
         logger.error("滴滴智能体返回 %s: %s", status, exc.response.text[:300])
-        # 400 = 没听懂这句话，让用户重说，而不是提示服务故障
-        return RETRY_REPLY if status == 400 else FAIL_REPLY
+        # 400 = 没听懂这句话。重问哪一句由网关按流程状态决定，这里只上报事实
+        if status == 400:
+            raise NotUnderstood("智能体未能识别操作意图") from exc
+        return FAIL_REPLY
     except Exception:
         logger.exception("滴滴智能体调用失败")
         return FAIL_REPLY

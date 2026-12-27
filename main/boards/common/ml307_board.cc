@@ -110,8 +110,80 @@ std::string Ml307Board::GetBoardJson() {
     board_json += "\"csq\":\"" + std::to_string(modem_->GetCsq()) + "\",";
     board_json += "\"imei\":\"" + modem_->GetImei() + "\",";
     board_json += "\"iccid\":\"" + modem_->GetIccid() + "\",";
+    // 模组 LBS 定位结果（无 radius/descr，OneOs 平台不返回），网关用它预填城市
+    board_json += "\"lbs\":" + GetLbsJson() + ",";
     board_json += "\"cereg\":" + modem_->GetRegistrationState().ToString() + "}";
     return board_json;
+}
+
+void Ml307Board::RefreshLbs() {
+    auto uart = modem_->GetAtUart();
+    if (uart == nullptr) {
+        return;
+    }
+    struct LbsFix {
+        std::mutex mutex;
+        bool done = false;
+        int stat = -1;
+        double lng = 0.0;
+        double lat = 0.0;
+    } fix;
+    auto callback = [&fix](const std::string& command, const std::vector<AtArgumentValue>& arguments) {
+        if (command != "MLBSLOC" || arguments.empty()) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(fix.mutex);
+        fix.stat = arguments[0].int_value;
+        if (arguments.size() >= 3) {
+            fix.lng = arguments[1].type == AtArgumentValue::Type::Double
+                          ? arguments[1].double_value
+                          : std::atof(arguments[1].string_value.c_str());
+            fix.lat = arguments[2].type == AtArgumentValue::Type::Double
+                          ? arguments[2].double_value
+                          : std::atof(arguments[2].string_value.c_str());
+        }
+        fix.done = true;
+    };
+    // MLBSLOC 的结果是异步 URC，用回调 + 轮询把它同步化
+    auto iterator = uart->RegisterUrcCallback(callback);
+    bool sent = uart->SendCommand("AT+MLBSLOC", 5000);
+    for (int i = 0; sent && i < 80; ++i) {
+        {
+            std::lock_guard<std::mutex> lock(fix.mutex);
+            if (fix.done) {
+                break;
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    uart->UnregisterUrcCallback(iterator);
+
+    std::lock_guard<std::mutex> lock(fix.mutex);
+    if (fix.done && fix.stat == 100 && (fix.lng != 0.0 || fix.lat != 0.0)) {
+        lbs_lng_ = fix.lng;
+        lbs_lat_ = fix.lat;
+        lbs_valid_ = true;
+        lbs_at_us_ = esp_timer_get_time();
+        ESP_LOGI(TAG, "LBS 定位：%.6f,%.6f", lbs_lng_, lbs_lat_);
+    } else {
+        ESP_LOGW(TAG, "LBS 定位未成功：stat=%d", fix.stat);
+    }
+}
+
+std::string Ml307Board::GetLbsJson() {
+    if (modem_ == nullptr || !modem_->network_ready()) {
+        return "{}";
+    }
+    // 一分钟内复用上次结果，避免每次 hello 都多等一两秒
+    if (!lbs_valid_ || esp_timer_get_time() - lbs_at_us_ > 60LL * 1000 * 1000) {
+        RefreshLbs();
+    }
+    if (!lbs_valid_) {
+        return "{}";
+    }
+    char buffer[64];
+    snprintf(buffer, sizeof(buffer), "{\"lng\":%.6f,\"lat\":%.6f}", lbs_lng_, lbs_lat_);
+    return std::string(buffer);
 }
 
 void Ml307Board::SetPowerSaveMode(bool enabled) {
