@@ -64,12 +64,12 @@ def _headers() -> dict[str, str]:
     }
 
 
-def _payload(messages: list[dict], stream: bool) -> dict:
+def _payload(messages: list[dict], stream: bool, temperature: float | None = None) -> dict:
     payload = {
         "model": Config.CHAT_MODEL,
         "messages": messages,
         "stream": stream,
-        "temperature": Config.CHAT_TEMPERATURE,
+        "temperature": Config.CHAT_TEMPERATURE if temperature is None else temperature,
     }
     # 允许通过 .env 追加厂商私有参数，例如关闭推理模型的思考过程
     if Config.CHAT_EXTRA_BODY:
@@ -104,9 +104,9 @@ async def _stream_once(messages: list[dict]) -> AsyncIterator[str]:
                 yield delta
 
 
-async def _complete_once(messages: list[dict]) -> str:
+async def _complete_once(messages: list[dict], temperature: float | None = None) -> str:
     response = await _client.post(
-        _endpoint(), json=_payload(messages, False), headers=_headers()
+        _endpoint(), json=_payload(messages, False, temperature), headers=_headers()
     )
     if response.status_code >= 400:
         raise RuntimeError(
@@ -117,6 +117,12 @@ async def _complete_once(messages: list[dict]) -> str:
     if not choices:
         return ""
     return (choices[0].get("message") or {}).get("content", "").strip()
+
+
+async def complete(messages: list[dict], temperature: float = 0.0) -> str:
+    """无状态补全：不读写会话历史，供意图分类这类一次性判断使用。"""
+
+    return await _complete_once(messages, temperature)
 
 
 async def stream_reply(session_id: str, text: str) -> AsyncIterator[str]:

@@ -17,6 +17,7 @@
 
 #include <cstring>
 #include <esp_log.h>
+#include <esp_system.h>
 #include <cJSON.h>
 #include <driver/gpio.h>
 #include <arpa/inet.h>
@@ -62,6 +63,24 @@ Application::Application() {
     esp_timer_create_args_t clock_timer_args = {
         .callback = [](void* arg) {
             Application* app = (Application*)arg;
+            // 主循环卡死兜底：主任务被阻塞时什么事件都处理不了，表现就是
+            // "设备死机、按键和唤醒词都没反应、只能断电"。这里每秒比对一次
+            // 主循环心跳，连续 45 秒没推进就主动复位自愈。
+            // 取 45 秒而不是更短：建立连接本身就可能在主任务里阻塞 20 秒左右，
+            // 阈值太紧会把正常的长等待误判成卡死。
+            static uint32_t last_ticks = 0;
+            static int stalled = 0;
+            uint32_t ticks = app->main_loop_ticks_;
+            if (ticks == last_ticks) {
+                stalled++;
+                if (stalled >= 45) {
+                    ESP_LOGE(TAG, "主循环 %d 秒无心跳，判定卡死，主动重启", stalled);
+                    esp_restart();
+                }
+            } else {
+                last_ticks = ticks;
+                stalled = 0;
+            }
             xEventGroupSetBits(app->event_group_, MAIN_EVENT_CLOCK_TICK);
         },
         .arg = this,
@@ -70,12 +89,38 @@ Application::Application() {
         .skip_unhandled_events = true
     };
     esp_timer_create(&clock_timer_args, &clock_timer_handle_);
+
+    // 掉线自动重连：会话进行中网络断了，别让设备停在待机等用户再唤醒
+    esp_timer_create_args_t reconnect_timer_args = {
+        .callback = [](void* arg) {
+            Application* app = (Application*)arg;
+            app->Schedule([app]() {
+                if (app->device_state_ != kDeviceStateIdle || app->protocol_ == nullptr) {
+                    return;
+                }
+                if (app->protocol_->IsAudioChannelOpened()) {
+                    return;
+                }
+                ESP_LOGW(TAG, "第 %d 次自动重连音频通道", app->reconnect_attempts_);
+                app->StartListening();
+            });
+        },
+        .arg = this,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "reconnect_timer",
+        .skip_unhandled_events = true
+    };
+    esp_timer_create(&reconnect_timer_args, &reconnect_timer_handle_);
 }
 
 Application::~Application() {
     if (clock_timer_handle_ != nullptr) {
         esp_timer_stop(clock_timer_handle_);
         esp_timer_delete(clock_timer_handle_);
+    }
+    if (reconnect_timer_handle_ != nullptr) {
+        esp_timer_stop(reconnect_timer_handle_);
+        esp_timer_delete(reconnect_timer_handle_);
     }
     vEventGroupDelete(event_group_);
 }
@@ -419,8 +464,10 @@ void Application::Start() {
     /* Start the clock timer to update the status bar */
     esp_timer_start_periodic(clock_timer_handle_, 1000000);
 
-    // 播报中被用户打断：VAD 判定为语音后还要连续保持 250ms 才算，
-    // 避免喇叭回声残留或咳嗽把回答切掉
+    // 播报中被用户打断：VAD 判定为语音后还要连续保持 500ms 才算，
+    // 避免喇叭回声残留或咳嗽把回答切掉。250ms 实测太短：车辆信息播报
+    // 只播了 1.5 秒就被自己的回声打断（服务端同时段麦克风 RMS 只有 17，
+    // 用户根本没说话）。真人抢话都会持续半秒以上，500ms 不影响打断手感。
     esp_timer_create_args_t barge_in_timer_args = {
         .callback = [](void* arg) {
             auto app = (Application*)arg;
@@ -493,7 +540,19 @@ void Application::Start() {
         Schedule([this]() {
             auto display = Board::GetInstance().GetDisplay();
             display->SetChatMessage("system", "");
+            // 会话进行中掉线（正在播报/聆听）：自动重连，别让设备停在待机
+            // 等用户重新唤醒。网关侧支持重连补播上一轮追问。
+            bool mid_session = (device_state_ == kDeviceStateSpeaking ||
+                                device_state_ == kDeviceStateListening);
             SetDeviceState(kDeviceStateIdle);
+            if (mid_session && reconnect_timer_handle_ != nullptr && reconnect_attempts_ < 3) {
+                reconnect_attempts_++;
+                int delay_ms = 2000 * reconnect_attempts_;  // 2s / 4s / 6s
+                ESP_LOGW(TAG, "会话中掉线，%d ms 后自动重连（第 %d 次）",
+                         delay_ms, reconnect_attempts_);
+                esp_timer_stop(reconnect_timer_handle_);
+                esp_timer_start_once(reconnect_timer_handle_, (uint64_t)delay_ms * 1000);
+            }
         });
     });
     protocol_->OnIncomingJson([this, display](const cJSON* root) {
@@ -674,10 +733,13 @@ void Application::MainEventLoop() {
                 auto led = Board::GetInstance().GetLed();
                 led->OnStateChanged();
             } else if (device_state_ == kDeviceStateSpeaking) {
+                // 播报刚起头这 500ms 里扬声器回声最强，整段不参与抢话判定
+                auto since_start = std::chrono::steady_clock::now() - speaking_started_at_;
+                bool settled = since_start > std::chrono::milliseconds(500);
                 // 播报中用户开口：先确认语音持续，再本地打断，不等服务器
-                if (audio_service_.IsVoiceDetected()) {
+                if (audio_service_.IsVoiceDetected() && settled) {
                     esp_timer_stop(barge_in_timer_handle_);
-                    esp_timer_start_once(barge_in_timer_handle_, 250 * 1000);
+                    esp_timer_start_once(barge_in_timer_handle_, 500 * 1000);
                 } else {
                     esp_timer_stop(barge_in_timer_handle_);
                 }
@@ -695,6 +757,7 @@ void Application::MainEventLoop() {
 
         if (bits & MAIN_EVENT_CLOCK_TICK) {
             clock_ticks_++;
+            main_loop_ticks_++;
             auto display = Board::GetInstance().GetDisplay();
             display->UpdateStatusBar();
 
@@ -790,8 +853,13 @@ void Application::AbortSpeaking(AbortReason reason) {
 }
 
 void Application::CheckBargeIn() {
-    // 250ms 确认窗口到期：仍在播报且用户还在说话，才判定为抢话
+    // 500ms 确认窗口到期：仍在播报且用户还在说话，才判定为抢话
     if (device_state_ != kDeviceStateSpeaking || !audio_service_.IsVoiceDetected()) {
+        return;
+    }
+    // 播报刚起头时扬声器回声最重，这段时间内的判定一律作废
+    if (std::chrono::steady_clock::now() - speaking_started_at_ <=
+        std::chrono::milliseconds(500)) {
         return;
     }
     ESP_LOGI(TAG, "播报中用户开口，本地立即打断播报");
@@ -819,6 +887,11 @@ void Application::SetDeviceState(DeviceState state) {
     
     clock_ticks_ = 0;
     auto previous_state = device_state_;
+    if (state == kDeviceStateSpeaking && previous_state != kDeviceStateSpeaking) {
+        speaking_started_at_ = std::chrono::steady_clock::now();
+        // 能进入播报说明链路是通的，重连计数清零
+        reconnect_attempts_ = 0;
+    }
     device_state_ = state;
     ESP_LOGI(TAG, "STATE: %s", STATE_STRINGS[device_state_]);
     // 播报期间不再上传麦克风音频：4G 上连续发几十秒会偶发 Ml307Tcp 发送失败，

@@ -25,6 +25,18 @@ MAX_BUFFER_BYTES = SAMPLE_RATE * 2 * 10
 OK_CODES = (10000, 101)
 
 
+# 进程内的建连计数。上游按 AppId 限并发，出问题时必须能一眼看出是
+# "建得太多"还是"关不掉"，否则只能靠猜。
+_STATS = {"start": 0, "ok": 0, "fail": 0, "close": 0, "active": 0}
+
+
+def stats_text() -> str:
+    return (
+        f"累计 建 {_STATS['start']} / 成 {_STATS['ok']} / 败 {_STATS['fail']} / "
+        f"关 {_STATS['close']} / 活跃 {_STATS['active']}"
+    )
+
+
 class TelecomAsrSession:
     """一路设备对应一路星辰超多方言实时 ASR。"""
 
@@ -39,6 +51,7 @@ class TelecomAsrSession:
         self._receiver_task: asyncio.Task | None = None
         self._end_event = asyncio.Event()
         self._closing = False
+        self._started = False
         self._next_send_at = 0.0
         self._last_sentence = ""
         self._last_partial = ""
@@ -47,6 +60,17 @@ class TelecomAsrSession:
         self._sent_chunks = 0
 
     async def start(self):
+        _STATS["start"] += 1
+        try:
+            await self._start()
+        except Exception:
+            _STATS["fail"] += 1
+            raise
+        _STATS["ok"] += 1
+        _STATS["active"] += 1
+        self._started = True
+
+    async def _start(self):
         url, sign_path = resolve_url(Config.TELECOM_WS_BASE, Config.TELECOM_ASR_PATH)
         headers = build_auth_headers(
             "GET", sign_path, device_uuid=self._device_uuid
@@ -298,6 +322,10 @@ class TelecomAsrSession:
             await self.close()
 
     async def close(self):
+        if self._started:
+            self._started = False
+            _STATS["close"] += 1
+            _STATS["active"] = max(0, _STATS["active"] - 1)
         self._closing = True
         for task in (self._sender_task, self._receiver_task):
             if task is not None and not task.done():

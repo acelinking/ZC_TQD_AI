@@ -72,6 +72,26 @@ class Config:
     # 两次 TTS 合成之间的最小间隔（秒）。实测服务端连接复用稳定，默认不额外等待
     TELECOM_TTS_MIN_INTERVAL = _float("TELECOM_TTS_MIN_INTERVAL", 0.0)
 
+    # 语音实现：stream = 星辰 Xing-Audio4.0 方言版；telecom = 原星辰接口
+    VOICE_PROVIDER = os.getenv("VOICE_PROVIDER", "stream").strip().lower()
+    TELEAI_API_KEY = os.getenv(
+        "TELEAI_API_KEY", "sk-SmR8HO5cF3o2tRBE09Cd9OcH64orYcBG9eao16Z0PPM5ne1mcSKj"
+    )
+    TELEAI_ASR_URL = os.getenv(
+        "TELEAI_ASR_URL",
+        "wss://api-maas.teleai.com.cn/aipaas/voice/v1/xingAsrStreaming/llm-asr",
+    )
+    TELEAI_TTS_URL = os.getenv(
+        "TELEAI_TTS_URL",
+        "wss://api-maas.teleai.com.cn/aipaas/voice/v1/xingTtsStreaming/llm-tts",
+    )
+    # 识别智能度 0=保守（只给原文）/ 1=轻度润色。必须为 1 才有段落级
+    # smart_text——方言翻译成普通话就走这条；方言判定用的是 raw_text，不受影响
+    TELEAI_ASR_SMART_LEVEL = _int("TELEAI_ASR_SMART_LEVEL", 1)
+    TELEAI_ASR_DIALECT_TRANS = _bool("TELEAI_ASR_DIALECT_TRANS", True)
+    # 默认普通话音色；识别到用户说方言时由 telecom.dialect 换成对应方言音色
+    TELEAI_TTS_VOICE = os.getenv("TELEAI_TTS_VOICE", "xingyue")
+
     # 滴滴打车智能体：POST JSON，返回文本
     AGENT_URL = os.getenv("AGENT_URL", "http://127.0.0.1:8100/v1/chat-messages")
     AGENT_TOKEN = os.getenv("AGENT_TOKEN", "")
@@ -91,6 +111,12 @@ class Config:
 
     # 智能体后端：llm 表示在线对话模型，http 表示自定义 HTTP 接口
     AGENT_MODE = os.getenv("AGENT_MODE", "llm")
+
+    # 技能路由：关闭时保持单技能行为（llm 模式整体走问答，其余走打车）；
+    # 打开后词表优先，未命中的说法交给模型分类
+    SKILL_ROUTE = _bool("SKILL_ROUTE", False)
+    # 路由分类最多等多久（秒）：超时按词表/问答兜底，不能让用户干等
+    SKILL_ROUTE_TIMEOUT = _float("SKILL_ROUTE_TIMEOUT", 1.2)
 
     # 在线聊天模型（OpenAI 兼容接口）
     CHAT_BASE_URL = os.getenv("CHAT_BASE_URL", "https://api.tokenplus.cn/v1")

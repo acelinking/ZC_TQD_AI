@@ -40,8 +40,11 @@
 /* 编码队列原来只有 2 帧（120ms），网络或解码一波动就满；满了之后 AFE 取数任务
    会在 PushTaskToEncodeQueue 里同步等 2 秒，期间 feed 环冲区必然溢出、
    麦克风音频成片丢失（串口大量 "Ringbuffer of AFE(FEED) is full"）。
-   16 帧约 1 秒 PCM（约 30KB），足够吸收抖动。 */
-#define MAX_ENCODE_TASKS_IN_QUEUE 16
+   16 帧约 1 秒 PCM（约 30KB），足够吸收抖动。
+   抢话补发一次要压入 1.5 秒预录（25 帧），16 帧装不下、每个还要最多等 300ms，
+   累计能把主任务拖住好几秒（表现就是"打断后设备卡死"），因此放大到 32 帧：
+   25 帧预录可一次入队，不触发等待。 */
+#define MAX_ENCODE_TASKS_IN_QUEUE 32
 #define MAX_PLAYBACK_TASKS_IN_QUEUE 2
 /* 下行解码缓冲按 14.4 秒（240 帧）准备：公网 Wi-Fi 抖动时数据会在 TCP 里攒成
    突发一次性到达，原来 2.4 秒的缓冲一冲就满，满了直接丢帧；丢帧后 Opus 预测
@@ -154,8 +157,10 @@ private:
     std::atomic<int> dropped_decode_packets_{0};
     std::atomic<bool> upload_paused_{false};
 
-    // 播报期的预录环：固定 1 秒（16kHz 单声道），优先放 PSRAM
-    static constexpr size_t kPrerollCapacity = 16000;
+    // 播报期的预录环：1.5 秒（16kHz 单声道，48 KB），优先放 PSRAM。
+    // 抢话确认要 500ms、VAD 确认还要 ~250ms，1 秒只剩 250ms 余量，
+    // 声音轻的用户会把话头挤出环外，所以放到 1.5 秒。
+    static constexpr size_t kPrerollCapacity = 24000;
     int16_t* preroll_buf_ = nullptr;
     size_t preroll_write_ = 0;
     size_t preroll_count_ = 0;
@@ -187,7 +192,8 @@ private:
     void AudioInputTask();
     void AudioOutputTask();
     void OpusCodecTask();
-    void PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t>&& pcm);
+    void PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t>&& pcm,
+                              int wait_ms = 300);
     void SetDecodeSampleRate(int sample_rate, int frame_duration);
     void CheckAndUpdateAudioPowerState();
 };

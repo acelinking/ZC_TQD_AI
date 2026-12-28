@@ -209,6 +209,10 @@ void AudioService::FlushPrerollToEncodeQueue() {
     size_t read = (preroll_write_ + kPrerollCapacity - preroll_count_) % kPrerollCapacity;
     size_t remaining = preroll_count_;
     ESP_LOGW(TAG, "抢话补发预录音频 %.0f ms", remaining * 1000.0f / 16000.0f);
+    // 整段补发只给 500ms 的排队预算：这段代码跑在主任务里（CheckBargeIn），
+    // 队列满时每帧等 300ms 会把按键、状态机、唤醒词全拖死。宁可后面几帧
+    // 丢掉，也不能让主任务停摆——话头已经排在前面，丢的是尾巴。
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
     while (remaining > 0) {
         size_t take = remaining < chunk ? remaining : chunk;
         std::vector<int16_t> pcm(take);
@@ -217,7 +221,14 @@ void AudioService::FlushPrerollToEncodeQueue() {
         }
         read = (read + take) % kPrerollCapacity;
         remaining -= take;
-        PushTaskToEncodeQueue(kAudioTaskTypeEncodeToSendQueue, std::move(pcm));
+        auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()).count();
+        if (left <= 0) {
+            ESP_LOGW(TAG, "补发排队超预算，丢弃剩余 %.0f ms 预录", remaining * 1000.0f / 16000.0f);
+            break;
+        }
+        PushTaskToEncodeQueue(kAudioTaskTypeEncodeToSendQueue, std::move(pcm),
+                              static_cast<int>(left));
     }
     preroll_count_ = 0;
     preroll_write_ = 0;
@@ -477,7 +488,8 @@ void AudioService::SetDecodeSampleRate(int sample_rate, int frame_duration) {
     }
 }
 
-void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t>&& pcm) {
+void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t>&& pcm,
+                                         int wait_ms) {
     auto task = std::make_unique<AudioTask>();
     task->type = type;
     task->pcm = std::move(pcm);
@@ -500,7 +512,7 @@ void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t
        队列已放大到 16 帧，正常情况下不会走到这条路；真堵住时宁可少一帧也不能
        让 AFE 取数停 2 秒，那会丢掉整段说话。 */
     bool room = audio_queue_cv_.wait_for(
-        lock, std::chrono::milliseconds(300),
+        lock, std::chrono::milliseconds(wait_ms),
         [this]() { return audio_encode_queue_.size() < MAX_ENCODE_TASKS_IN_QUEUE; });
     if (!room) {
         dropped_audio_frames_.fetch_add(1);

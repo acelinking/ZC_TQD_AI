@@ -40,6 +40,13 @@ class MockAsrSession:
     async def close(self):
         self._closed = True
 
+    def is_closed(self) -> bool:
+        return self._closed
+
+    def has_unemitted(self) -> bool:
+        # 桩没有中间结果状态，按"没有待发文本"处理，保持通道可复用
+        return False
+
 
 class MockTtsClient:
     """返回 24 kHz 静音 PCM，验证服务端分帧与下发链路。"""

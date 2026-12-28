@@ -232,6 +232,14 @@ async def resolve(device_id: str, board: dict | None, client_ip: str = "") -> Ge
     if info is None:
         info = await _locate_by_ip(client_ip)
     if info is None:
+        # 这次没定位成功（模组 LBS 返回 stat=-1、基站接口又没权限）：
+        # 沿用该设备上次成功的位置，别让起点预填凭空消失。
+        cached = get(device_id)
+        if cached is not None:
+            logger.info(
+                "本次定位失败，沿用上次位置：%s（来源 %s）", cached.city or "未知", cached.source
+            )
+            return cached
         return None
     if not info.city:
         info.city = await _city_of(info.lng, info.lat)

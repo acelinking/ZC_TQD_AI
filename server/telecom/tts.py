@@ -82,7 +82,8 @@ class TelecomTtsClient:
             # 部分环境不主动下发握手包，直接继续
             logger.debug("星辰 TTS 未收到握手包，直接开始合成")
 
-    async def synthesize(self, text: str):
+    async def synthesize(self, text: str, voice: str | None = None):
+        # voice 只为兼容方言实现（tts_stream）的调用签名，原接口不支持按句换音色
         async with self._lock:
             if len(text) > MAX_TEXT_CHARS:
                 logger.warning("TTS 文本超过 %s 字，已截断", MAX_TEXT_CHARS)

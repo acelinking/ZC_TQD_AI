@@ -12,20 +12,31 @@ import uvicorn
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 
 import xiaozhi_protocol as xp
-from agent import reply as agent_reply
-from agent import reset as agent_reset
-from agent.didi import NotUnderstood as AgentNotUnderstood
 import geo
-from agent.didi import awaiting_input as agent_awaiting_input
-from agent.didi import last_state as agent_last_state
-from agent.didi import speculate as agent_speculate
-from agent.didi import conversation_id_of as agent_conversation_id
-from agent.didi import subscribe_events as agent_subscribe_events
+# 技能与具体智能体由编排层决定，网关这边只认这几个入口
+from orchestrator import NotUnderstood as AgentNotUnderstood
+from orchestrator import awaiting_input as agent_awaiting_input
+from orchestrator import conversation_id_of as agent_conversation_id
+from orchestrator import last_state as agent_last_state
+from orchestrator import reply as agent_reply
+from orchestrator import reset as agent_reset
+from orchestrator import arbitrate as agent_arbitrate
+from orchestrator import speculate as agent_speculate
+from orchestrator import subscribe_events as agent_subscribe_events
 from audio.opus_codec import DEVICE_FRAME_MS, OpusDecoder, OpusStreamEncoder
 from config import Config
-from telecom.asr import TelecomAsrSession
+from telecom.asr import stats_text as asr_stats_text
+from telecom.dialect import voice_of as dialect_voice
 from telecom.mock import MockAsrSession, MockTtsClient
-from telecom.tts import shared_client
+
+# 语音实现二选一：stream = 星辰 Xing-Audio4.0 方言版（能用方言说话/识别），
+# telecom = 原来的星辰接口。两者接口一致，业务代码不用区分。
+if Config.VOICE_PROVIDER == "stream":
+    from telecom.asr_stream import StreamAsrSession as AsrSession
+    from telecom.tts_stream import shared_client as tts_shared_client
+else:
+    from telecom.asr import TelecomAsrSession as AsrSession
+    from telecom.tts import shared_client as tts_shared_client
 
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
@@ -188,6 +199,177 @@ def _looks_like_new_trip(text: str) -> bool:
     return bool(re.search(r"(去|到|往|回)[\u4e00-\u9fa5]{2,}", text))
 
 
+# 用户回答候选位置时爱说"第一个/第二个"，语音识别会把它粘在一长串里
+# （"就是第一个收集部人啊"），直接送滴滴只换来一句"没听清"。
+_CHINESE_DIGITS = {
+    "一": "1", "二": "2", "两": "2", "三": "3", "四": "4",
+    "五": "5", "六": "6", "七": "7", "八": "8", "九": "9",
+}
+_ORDINAL = re.compile(r"(?:第|序号|选)\s*([一二两三四五六七八九1-9])")
+# 这些词一出现，说明上一轮是在让用户从多个候选里挑一个
+CHOICE_PROMPT_WORDS = ("选哪个位置", "请说名称或序号", "选一个")
+
+
+def _option_index(text: str) -> str:
+    """从"第一个/序号2/选三"里取出候选序号；取不到返回空串。"""
+    match = _ORDINAL.search(text or "")
+    if not match:
+        return ""
+    value = match.group(1)
+    return _CHINESE_DIGITS.get(value, value if value.isdigit() else "")
+
+
+# 滴滴一次会报三个候选点位，方言场景下名字长、识别又容易错，
+# 念三个既费时又难挑，按起点候选的做法只念前两个（第三个仍可报序号选）。
+_CANDIDATE_LIST = re.compile(r"(附近有多个位置：)([^。]+)")
+
+
+def _trim_candidates(text: str, keep: int = 2) -> str:
+    match = _CANDIDATE_LIST.search(text or "")
+    if not match:
+        return text
+    items = [item for item in match.group(2).split("、") if item.strip()]
+    if len(items) <= keep:
+        return text
+    return text[: match.start(2)] + "、".join(items[:keep]) + text[match.end(2) :]
+
+
+# 从"您是从A还是B上车吗"和"附近有多个位置：X、Y"里把候选抽出来，
+# 用户回答时优先按候选名确认，而不是让滴滴拿这句原文重新做地图搜索
+_ORIGIN_CHOICE = re.compile(r"您是从(.+?)还是(.+?)上车吗")
+_LIST_CHOICE = re.compile(r"附近有多个位置：([^。]+)")
+
+
+def _extract_candidates(text: str) -> list[str]:
+    match = _ORIGIN_CHOICE.search(text or "")
+    if match:
+        return [match.group(1).strip(), match.group(2).strip()]
+    match = _LIST_CHOICE.search(text or "")
+    if match:
+        return [item.strip() for item in match.group(1).split("、") if item.strip()]
+    return []
+
+
+def _char_overlap(a: str, b: str) -> float:
+    sa = {ch for ch in a if ch.strip("。！？，、()（）- ")}
+    sb = {ch for ch in b if ch.strip("。！？，、()（）- ")}
+    if not sa or not sb:
+        return 0.0
+    return len(sa & sb) / min(len(sa), len(sb))
+
+
+def _pick_candidate(text: str, candidates: list[str]) -> str:
+    """用户这句话是不是在指某个候选（"我从XX上车"）；是就返回该候选全名。"""
+    if not candidates:
+        return ""
+    core = text.strip().strip("。！？!?，,、 ").replace(" ", "")
+    for word in ("我从", "从", "我要", "我", "就", "选", "要", "在", "那个", "这个", "这边", "那边", "出发", "上车", "是"):
+        core = core.replace(word, "")
+    if len(core) < 2:
+        return ""
+    best, best_score = "", 0.0
+    for candidate in candidates:
+        name = candidate.split("(")[0].split("（")[0].split("-")[0].strip()
+        if core == candidate:
+            score = 2.2
+        elif name and core == name:
+            # 名字对上了但候选还带后缀（"…-江浙菜"），让完全一致的那个优先
+            score = 1.8
+        elif core in candidate or (name and core in name):
+            # 用户说得短、候选更长（"白塘景苑商业街" vs "…-江浙菜"）：越短越贴切
+            score = 1.5 - (len(candidate) - len(core)) / 100.0
+        elif candidate in core or (name and name in core):
+            score = 1.4
+        else:
+            score = _char_overlap(core, candidate)
+            if score >= 0.6:
+                # 长度越接近越可信：用户只说"白塘景苑商业街"，不该选成
+                # "白塘景苑商业街-江浙菜"
+                span = max(len(candidate), len(core), 1)
+                score -= abs(len(candidate) - len(core)) / span * 0.8
+        if score > best_score:
+            best, best_score = candidate, score
+    return best if best_score >= 0.6 else ""
+
+
+# 具体楼栋号：用户已经说到"3幢""20幢""12栋""5号楼"这种能钉死到一栋楼的地址
+_BUILDING_TOKEN = re.compile(
+    r"(?:[0-9]+|[一二三四五六七八九十百零]+)\s*(?:号楼|号院|单元|幢|栋|室)"
+)
+
+
+def _norm_building(token: str) -> str:
+    return re.sub(r"\s+", "", token or "").replace("栋", "幢").replace("号楼", "幢")
+
+
+def _has_building_number(text: str) -> bool:
+    return bool(_BUILDING_TOKEN.search(text or ""))
+
+
+def _pick_closest_candidate(text: str, candidates: list[str]) -> str:
+    """用户说的是"地名+楼栋号"时，从候选里挑最相近的一个。
+
+    楼栋号必须对上（用户说 20 幢，不能选成 29 幢），再按小区名的字重合度和
+    长度接近程度挑；挑不出来返回空串，让原来的候选流程兜底。
+    """
+    if not candidates:
+        return ""
+    core = (text or "").strip().strip("。！？!?，,、 ").replace(" ", "")
+    if not core:
+        return ""
+    user_b = _BUILDING_TOKEN.search(core)
+    user_b_token = _norm_building(user_b.group(0)) if user_b else ""
+    core_base = _BUILDING_TOKEN.sub("", core) if user_b else core
+    best, best_score = "", 0.0
+    for candidate in candidates:
+        cand_b = _BUILDING_TOKEN.search(candidate)
+        cand_b_token = _norm_building(cand_b.group(0)) if cand_b else ""
+        base = candidate.split("(")[0].split("（")[0].split("-")[0].strip()
+        base = _BUILDING_TOKEN.sub("", base)
+        score = _char_overlap(core_base, base) if core_base else 0.0
+        if core_base and base:
+            span = max(len(base), len(core_base), 1)
+            score -= abs(len(base) - len(core_base)) / span * 0.2
+        if user_b_token and cand_b_token:
+            score += 0.6 if user_b_token == cand_b_token else -0.4
+        if score > best_score:
+            best, best_score = candidate, score
+    return best if best_score >= 0.6 else ""
+
+
+# 上一轮网关替用户从候选里挑了一个并问"对吗"时，用户这些回答算同意
+_AFFIRM_WORDS = ("对", "是", "可以", "好的", "好", "行", "嗯", "没错", "就这个", "这个")
+_NEGATE_WORDS = ("不对", "不是", "不可以", "不行", "不要", "不用", "错了", "别", "不")
+
+
+def _is_affirmative(text: str) -> bool:
+    core = (text or "").strip().strip("。！？!?，,、 ").replace(" ", "")
+    if not core or any(word in core for word in _NEGATE_WORDS):
+        return False
+    return any(word in core for word in _AFFIRM_WORDS)
+
+
+def _looks_like_full_trip(text: str) -> bool:
+    """是不是完整重报了一趟行程（同时有起点和终点："从A到B"）。"""
+    return bool(re.search(r"从.{1,}(?:到|去|往).{1,}", text or ""))
+
+
+def _split_question(text: str) -> tuple[str, str]:
+    """把结尾的问句从长播报里拆出来单独合成。
+
+    只在"前面有完整句号、结尾是问句"这种稳妥情况下拆：长播报被打断时，
+    用户至少能听到"要选哪个"这句；拆不准就不拆，避免把话截断。
+    """
+    value = (text or "").strip()
+    if len(value) < 12 or not value.endswith(("？", "?")):
+        return value, ""
+    start = value.rfind("。") + 1
+    info, question = value[:start].strip(), value[start:].strip()
+    if len(info) < 6 or not question or len(question) > 30:
+        return value, ""
+    return info, question
+
+
 def _same_utterance(final: str, earlier: str) -> bool:
     """终稿是否就是刚才预解析的那一句（允许长一点/短一点）。"""
     a = final.strip().strip("。！？!?，,、 ").replace(" ", "")
@@ -240,9 +422,17 @@ TTS_MERGE_CHARS = 60
 # 4G 下 ASR 会话建立要 7 秒以上，原来缓存 10 秒会把这 7 秒旧音频一次性补推，
 # 旧内容被当成新话重新识别（同一句话被判成 3 轮）。只补最后 1.5 秒足够接上。
 MAX_PENDING_PCM = 16000 * 2 * 3 // 2
+# 播报中抢话时用户在说话、通道随时可能被 4003 掐断，这段要留够（6 秒）
+MAX_PENDING_ACTIVE_PCM = 16000 * 2 * 6
 # 缓存音频最多补推这么久以前录的。超过就直接丢掉：实测通道重试期间攒下的旧话
 # （16.7 秒前的"苏州"）被补推后当成用户的最新回答，滴滴据此把"苏州站"当成出发地。
 PENDING_REPLAY_MAX_AGE_SECONDS = 3.0
+# 用户还在说话、通道却被上游掐断时，这段音频是"正在说的话"，补推期限放宽
+PENDING_REPLAY_ACTIVE_MAX_AGE_SECONDS = 8.0
+# 通道被砍掉重建时，光补推"空窗那几百毫秒"没用：句首在被砍掉的旧连接里，
+# 上游只收到半句尾巴，既不出中间结果也不出终稿。这里留最近 6 秒整段语音，
+# 重建后整段重推，让上游从句子开头重新识别（收到识别结果后清空）。
+MAX_REPLAY_RING_PCM = 16000 * 2 * 6
 # 一轮对话彻底结束后静默多久收尾（秒）。叫车流程中用户可能要思考/看手机，
 # 期间 ASR 没有新文本，所以留足余量，收尾后仍可用唤醒词重新开始。
 IDLE_END_SECONDS = 20.0
@@ -263,10 +453,16 @@ ORDER_TIMER_TICK_SECONDS = 5.0
 ANNOUNCE_WAIT_SECONDS = 30.0
 # 主动播报前要求用户安静这么久（秒），避免和用户说话叠在一起
 ANNOUNCE_QUIET_SECONDS = 0.6
-# 订单事件里这些状态代表这一单已经结束，播完最后一句就收尾
+# 订单事件里这些状态代表这一单已经结束，播完最后一句就收尾。
+# 注意不要加 aborted：那是"这轮对话流程被中止"的流程状态，不是订单终态，
+# 实测 aborted 之后订单仍在正常等待接单。
 ORDER_TERMINAL_WORDS = (
-    "已完成", "已取消", "已支付", "已到达", "行程结束", "订单完成", "closed", "finished", "cancelled",
+    "已完成", "已取消", "已支付", "已到达", "行程结束", "订单完成", "closed", "finished",
+    "cancelled",
 )
+# 订单查询被上游限流（taxi_query_order quota exceeded）时，别继续按 1 秒重连，
+# 否则会一直撞配额、整条订阅永远拿不到司机信息
+ORDER_RATE_LIMIT_BACKOFF = 30.0
 # 设备侧不做“说完自动停”，完全等星辰自己的静音判断又偏慢。这里用能量门限
 # 做服务端 VAD：听到过说话后静音 2 秒，就主动给星辰发结束标记，让它立刻出终稿。
 # 1.2 秒实测会把“从苏州园区东沙湖邻里中心到苏州站”从中间切断（前半句先送去
@@ -346,7 +542,12 @@ SPEAK_START_TIMEOUT = 15.0
 # 识别通道“看着还在、其实已僵死”的判据（秒）。4G 空闲久了服务端会悄悄断开，
 # 客户端收不到 close 帧；用户说话后通道长时间毫无回应就当它死了重建。
 # 实测那次整整 58 秒没有回应，用户的一句话被完全吞掉，设备一直停在聆听中。
-ASR_IDLE_REBUILD_SECONDS = 20.0
+ASR_IDLE_REBUILD_SECONDS = 12.0
+# 连续建连失败后的退避上限（秒）。原来固定等 2 秒无限重试，实测一小时内
+# 撞了 222 次 1002，把上游配额彻底撞死。
+ASR_RETRY_MAX_DELAY = 30.0
+# 连着一整轮（6 次）都建不起来就告诉用户一句，别让他对着空气反复说话。
+ASR_NOTICE_ROUNDS = 1
 # 每一段文字是独立合成、独立编码的，段与段接缝处的波形是硬切，
 # 设备解码出来就是一声"啪"（两个字中间的爆音）。用 8 毫秒线性淡入淡出抹平。
 FADE_MS = 8
@@ -359,7 +560,7 @@ SILENCE_GAP_MIN_MS = 300
 # 屏幕显示文字的同时就能出声，不用再等 0.9 秒的星辰合成。
 SPEECH_CACHE_MAX_CHARS = 40
 SPEECH_CACHE_MAX_ENTRIES = 40
-_SPEECH_CACHE: dict[str, list[bytes]] = {}
+_SPEECH_CACHE: dict[tuple[str, str], list[bytes]] = {}
 # 句内静音压缩：合成音频里超过这个长度的内部停顿只保留这么长。
 # 星辰实测会在句中留 0.42 秒空白，听起来就是"卡一下"，压到 0.2 秒既听不出
 # 停顿又能省掉一半空等。
@@ -596,7 +797,7 @@ class DeviceSession:
         self.version = 1
         self.decoder = OpusDecoder()
         self.tts = None
-        self.asr: TelecomAsrSession | None = None
+        self.asr: AsrSession | None = None
         self.asr_task: asyncio.Task | None = None
         self.tts_queue: asyncio.Queue[tuple[int, str]] = asyncio.Queue()
         self.tts_worker: asyncio.Task | None = None
@@ -620,6 +821,22 @@ class DeviceSession:
         self._pending_keep_until = 0.0
         # 上一轮是否在问用户“从哪里出发”
         self._asked_origin = False
+        # 上一轮是否在让用户从多个候选位置里选一个（决定“第一个”要不要直接映射成序号）
+        self._awaiting_choice = False
+        # 上一轮播报里给出的候选点位（用户回答时按名字确认，不再让滴滴重新搜）
+        self._choice_candidates: list[str] = []
+        # 最近一次用户说的话：判断"用户已经说到具体楼栋号"要用它
+        self._last_user_text = ""
+        # 网关替用户挑好的候选点位（正在等用户说"对/是"确认）
+        self._confirm_candidate = ""
+        # 当时滴滴给出的全部候选，用户改口时还能在里面重新挑
+        self._confirm_alternatives: list[str] = []
+        # 候选已改成一句确认：同一段回复后面拖的"你要选哪个位置/请说名称或序号"要丢掉
+        self._suppress_choice_tail = False
+        # 同一轮的重复终稿（星辰常把同一句吐两遍，只差几个字）：记下来过滤
+        self._last_handled_turn = -1
+        self._last_handled_clean = ""
+        self._last_handled_at = 0.0
         # 重连后是否已经检查过能否接回上一单
         self._resume_checked = False
         # 识别通道建立期间用户已经说完话，建好后要补一次收尾
@@ -650,6 +867,21 @@ class DeviceSession:
         self._voice_frames = 0
         # 自愈重建的限流时刻（重建后 30 秒内不再因为"无回应"重建）
         self._asr_rebuild_at = 0.0
+        # 最近一次播出去、用户还没回答的问句：被打断或断线时靠它补播
+        self._unanswered_question = ""
+        self._question_replayed = 0
+        # 播报期只挂起推流、不关连接：一条通道能跨播报复用，建连次数少一半
+        self._asr_paused = False
+        # 连续失败轮数，以及"已经提示过用户"的标记
+        self._asr_fail_rounds = 0
+        self._asr_notice_shown = False
+        # 连续"通道活着却一个字都不吐"的重建次数：够了就告诉用户别干等
+        self._asr_rebuild_count = 0
+        # 最近 6 秒上行语音：通道重建后整段重推，避免只送半句尾巴
+        self._replay_ring = bytearray()
+        self._replay_at = 0.0
+        # 用户说过的方言（空 = 还没听出来，播报用普通话）
+        self._dialect = ""
         self._speaking_frames = 0
         self._barge_frames = 0
         self._barge_peak = 0.0
@@ -681,6 +913,7 @@ class DeviceSession:
         self._order_since = 0
         self._order_started_at = 0.0
         self._order_event_at = 0.0
+        self._order_rate_limited = False
         self._order_reminded = False
         self._announced: set[tuple[int, str]] = set()
         self._announced_plates: set[tuple[str, str]] = set()
@@ -749,7 +982,7 @@ class DeviceSession:
         self.tts = (
             MockTtsClient(Config.TELECOM_TTS_SAMPLE_RATE)
             if Config.TELECOM_MOCK
-            else shared_client()
+            else tts_shared_client()
         )
         # 下发给设备的输出采样率需与 TTS 保持一致，避免设备端重采样
         await self.send_json(
@@ -778,16 +1011,40 @@ class DeviceSession:
         except Exception:
             logger.warning("Opus 解码失败，丢弃一帧")
             return
-        if self.asr is not None:
+        if self._asr_paused:
+            # 播报期挂起：正常情况下设备不上行，只有回声残留，丢掉就行。
+            # 但如果播报中用户已经开口（抢话），这段话必须留着——星辰常在这时
+            # 以 4003 掐掉通道，等重建后补推，否则打断时说的半句整段丢失，
+            # 表现就是设备停在聆听中、再也没有任何识别结果。
+            if self._vad_speaking or self._utterance_has_speech:
+                self.pending_pcm.extend(pcm)
+                del self.pending_pcm[:-MAX_PENDING_ACTIVE_PCM]
+                self._pending_at = time.monotonic()
+        elif self.asr is not None:
             self.asr.push_pcm(pcm)
         elif self.listening or time.monotonic() < self._pending_keep_until:
-            # 只保留最新的 1.5 秒。原来缓存满了就不再追加，留下的反而是最早的
-            # 那段音频，通道重建后补推时等于把十几秒前的旧话当成新回答。
-            # 设备抢话时会先发 abort、再把打断前的 1 秒补发上来，这批帧在保护
-            # 窗口内即使还没有识别通道也要先收下（否则被打断时说的话直接丢）。
+            # 设备抢话时会先发 abort、再把打断前的预录（1.5 秒）+ 实时音频补发上来，
+            # 这批帧在保护窗口内即使还没有识别通道也要先收下。
+            #
+            # 缓存上限必须分两种情况：原来统一"只留最新 1.5 秒"，而预录本身就有
+            # 1.5 秒，于是每来一帧实时音频就从头删一帧——"确认""取消"的头一两个
+            # 字必然被删掉，正是"打断时第一第二个字没送过去"的原因。
+            # 保护窗口内（以及用户正在说话时）按 6 秒留，保证话头不被挤掉。
             self.pending_pcm.extend(pcm)
-            del self.pending_pcm[:-MAX_PENDING_PCM]
+            active = self._vad_speaking or time.monotonic() < self._pending_keep_until
+            overflow = len(self.pending_pcm) - (
+                MAX_PENDING_ACTIVE_PCM if active else MAX_PENDING_PCM
+            )
+            if overflow > 0:
+                del self.pending_pcm[:overflow]
             self._pending_at = time.monotonic()
+        # 非播报期的上行语音留一份最近 6 秒：通道被上游掐断/重建后整段重推，
+        # 否则补推的只是空窗那几百毫秒，句首留在旧连接里，上游永远只听到半句。
+        if not self.speaking and self.listening:
+            self._replay_ring.extend(pcm)
+            if len(self._replay_ring) > MAX_REPLAY_RING_PCM:
+                del self._replay_ring[:-MAX_REPLAY_RING_PCM]
+            self._replay_at = time.monotonic()
         self._track_speech(pcm)
         if self.speaking:
             self._speaking_frames += 1
@@ -919,6 +1176,8 @@ class DeviceSession:
             self._vad_speaking = False
             self._utterance_has_speech = False
             self._utterance_finalized = False
+            # 抢话后用户还在说：必须恢复推流，否则后面的话全被当成播报期回声丢掉
+            self._asr_paused = False
         finally:
             self._barging = False
 
@@ -988,6 +1247,8 @@ class DeviceSession:
         if time.monotonic() >= self._pending_keep_until:
             self.pending_pcm.clear()
         self.turn_id += 1
+        # 用户开口/抢话：恢复推流（播报期挂起过）
+        self._asr_paused = False
         # 用户抢话：停止当前播报。只有真的在播报时才断开 TTS 连接，
         # 正常多轮对话要复用这条连接（星辰新建连接约一半概率被 1002 拒绝）
         if self.speaking:
@@ -1004,9 +1265,13 @@ class DeviceSession:
         self._utterance_has_speech = False
         self._utterance_finalized = False
 
-        if self.asr is not None:
-            await self.asr.close()
+        # 通道还活着就复用：播报期已经不关它了，这里再关一次等于把刚建好的
+        # 连接扔掉重建，正是上游被限流的来源。只有通道已死、或者还挂着上一句
+        # 没吐完的文本时才换一条。
+        if self.asr is not None and (self.asr.is_closed() or self.asr.has_unemitted()):
+            stale = self.asr
             self.asr = None
+            asyncio.create_task(stale.close())
         self.asr_task = asyncio.create_task(self._open_asr())
         self._reply_texts.clear()
         # 上一轮如果被 4G 断线掐在播报中途，这里拿到那段文字，接回来先说一遍
@@ -1064,10 +1329,17 @@ class DeviceSession:
         if self._replay_text:
             # 已经要补播被掐断的那段内容了，别再叠一句"我们接着刚才的叫车"
             return
-        if time.monotonic() >= _FLOW_KEEP_UNTIL.get(self.flow_key, 0.0):
-            # 流程已过期（或本来就没有未完成的单），不做任何提示
-            return
         state = agent_last_state(self.flow_key)
+        if time.monotonic() >= _FLOW_KEEP_UNTIL.get(self.flow_key, 0.0):
+            # 流程已过期（或本来就没有未完成的单）。但滴滴侧那条旧会话可能还留着
+            # （断线时只要 awaiting_input 就保留）：隔了十几分钟重连还接着用，
+            # 用户新说的目的地会被旧流程当成"选车型/选出发地"的回答（实测 19:04
+            # 重连后滴滴回"现在是在选车型这一步哦"）。这里顺手把过期会话清掉。
+            if state and state.get("stage") != "ordered":
+                logger.info("重连时旧流程已过期（stage=%s），清空会话重新开始", state.get("stage"))
+                agent_reset(self.flow_key)
+                _FLOW_KEEP_UNTIL.pop(self.flow_key, None)
+            return
         stage = state.get("stage")
         if stage == "ordered":
             logger.info("重连恢复：订单在途，重新订阅司机信息")
@@ -1087,28 +1359,24 @@ class DeviceSession:
                 await self.tts_queue.put((self.turn_id, "我们接着刚才的叫车，你想选哪种车？"))
 
     async def _pause_asr_for_playback(self):
-        """进入播报时关掉识别通道。
+        """进入播报：挂起推流，但不关连接。
 
-        设备播报期间不上行音频（固件侧 SetUploadPaused），通道会空转几十秒。
-        实测一轮 25 秒的报价播报里，星辰把通道关了两次（"星辰 ASR 连接已关闭"）；
-        重建出来的新通道又在随后 58 秒空窗里失效，但这次我们感知不到，
-        用户开口后音频推上去一句回应都没有，设备就一直停在“聆听中”。
-        播报结束会由 _maybe_finish_playback 立刻重建，用户开口前通道已就绪。
+        以前是直接关掉通道、播报结束再重建：一轮对话里"收尾重建一次、
+        播报关掉再一次"等于每轮建两路，实测一轮打断多的话 3 分钟能建到 11 路，
+        随后上游开始一律以 1002 拒绝新会话（重启网关才恢复）。
+        现在只置挂起标记：播报期的上行帧本来就没有，通道留着下一轮的
+        抢话直接复用；真被星辰关掉了，_maybe_finish_playback 会按需重建。
         """
-        session = self.asr
-        self.asr = None
-        task = self.asr_task
-        self.asr_task = None
-        if task is not None and not task.done():
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-        if session is not None:
-            asyncio.create_task(session.close())
-            logger.info("播报开始，关闭识别通道（播报期间没有上行音频）")
+        if self.asr is None:
+            return
+        self._asr_paused = True
+        logger.info("播报开始，挂起识别通道（不关连接，播完继续用）")
 
-    async def _open_asr(self):
+    async def _open_asr(self, replay_recent: bool = False):
         # 星辰对新连接不稳定（常以 1002 拒绝握手），失败必须换连接重试；
         # 否则聆听期间没有识别通道，用户说的话只会堆在缓存里，表现为“没拾音”。
+        # replay_recent=True 表示这是"通道活着却一个字不吐"的自愈重建：
+        # 此时整段最近语音要重推，只补空窗等于永远只送半句话的尾巴。
         if self._opening_asr:
             return
         self._opening_asr = True
@@ -1128,7 +1396,7 @@ class DeviceSession:
                         on_end=_on_session_end,
                     )
                 else:
-                    session = TelecomAsrSession(
+                    session = AsrSession(
                         on_partial=self._on_partial,
                         on_sentence=self._on_sentence,
                         on_end=_on_session_end,
@@ -1157,9 +1425,25 @@ class DeviceSession:
                 # 但缓存音频如果已经过期（通道重试期间攒的旧话），补推进去会被
                 # 当成用户的最新回答：实测 16.7 秒前的"苏州"被当成出发地，
                 # 滴滴据此搜出"苏州站"当起点。过期的直接丢掉。
-                if self.pending_pcm:
+                if replay_recent and self._replay_ring:
+                    # 自愈重建：用户这几秒说的话整段重推，让上游从句子开头重新识别
+                    logger.info(
+                        "重建补推最近 %.1f 秒整段语音（空窗缓存 %.1f 秒已并入）",
+                        len(self._replay_ring) / 32000,
+                        len(self.pending_pcm) / 32000,
+                    )
+                    session.push_pcm(bytes(self._replay_ring))
+                    self.pending_pcm.clear()
+                elif self.pending_pcm:
                     age = time.monotonic() - self._pending_at
-                    if age > PENDING_REPLAY_MAX_AGE_SECONDS:
+                    # 用户话说到一半、通道被 4003 掐断重建的：这段是他正在说的话，
+                    # 放宽期限也要补推；说完的话才按 3 秒上限丢，避免旧话被当成新回答
+                    limit = (
+                        PENDING_REPLAY_ACTIVE_MAX_AGE_SECONDS
+                        if self._utterance_has_speech and not self._utterance_finalized
+                        else PENDING_REPLAY_MAX_AGE_SECONDS
+                    )
+                    if age > limit:
                         logger.info("补推跳过：缓存音频已过期 %.1f 秒", age)
                         self.pending_pcm.clear()
                     else:
@@ -1168,7 +1452,10 @@ class DeviceSession:
                         )
                         session.push_pcm(bytes(self.pending_pcm))
                         self.pending_pcm.clear()
-                logger.info("星辰 ASR 会话已建立")
+                self._asr_fail_rounds = 0
+                self._asr_notice_shown = False
+                self._asr_retry_at = 0.0
+                logger.info("星辰 ASR 会话已建立（%s）", asr_stats_text())
                 self._asr_active_at = time.monotonic()
                 if self._deferred_finalize:
                     # 建连期间用户已经说完，补做一次收尾，别把这一句丢掉
@@ -1178,12 +1465,33 @@ class DeviceSession:
                 return
         finally:
             self._opening_asr = False
-        # 四次都失败：交给空闲巡检每 2 秒重试，保证聆听期间总能恢复识别
-        self._asr_retry_at = time.monotonic() + 2.0
-        logger.error("星辰 ASR 连续建立失败，2 秒后自动重试")
+        # 一整轮都失败：指数退避，别每 2 秒一窝蜂去撞上游（实测撞 222 次后
+        # 上游会持续拒绝，只能重启网关）。同时告诉用户一句，别让他对着空气说话。
+        self._asr_fail_rounds += 1
+        delay = min(2.0 * (2 ** (self._asr_fail_rounds - 1)), ASR_RETRY_MAX_DELAY)
+        self._asr_retry_at = time.monotonic() + delay
+        logger.error(
+            "星辰 ASR 连续 %d 轮建立失败，%.0f 秒后重试（%s）",
+            self._asr_fail_rounds,
+            delay,
+            asr_stats_text(),
+        )
+        if (
+            self._asr_fail_rounds >= ASR_NOTICE_ROUNDS
+            and not self._asr_notice_shown
+            and self.listening
+            and not self.speaking
+        ):
+            self._asr_notice_shown = True
+            logger.warning("识别服务连续不可用，向用户播报提示")
+            await self.tts_queue.put(
+                (self.turn_id, "识别服务暂时不可用，请稍等一下再说。")
+            )
 
     async def _stop_listening(self):
         self.listening = False
+        # 停止聆听：历史语音环不再有用途，留着只会被下一次重建误重推
+        self._replay_ring.clear()
         if self.asr is not None:
             session = self.asr
             self.asr = None
@@ -1211,10 +1519,80 @@ class DeviceSession:
         self._vad_speaking = False
         self._utterance_has_speech = False
         self._utterance_finalized = False
+        # 打断后重新开始：历史语音环里是播报前的旧话，别让它被当成新回答重推
+        self._replay_ring.clear()
+        # 设备已经停播：恢复推流，紧接着补发的 1 秒预录要能进识别通道
+        self._asr_paused = False
         # 设备紧接着会补发打断前 1 秒的预录音频。保护窗口内既不清 pending 缓存，
         # 也要把这段音频收下来（哪怕设备还没来得及发 listen start），
         # 识别通道建好后一起补推，否则用户打断时说的那半句就丢了。
         self._pending_keep_until = time.monotonic() + 3.0
+        # 还没被回答的问句被打断就补播一次：否则用户只看到"聆听中"，
+        # 根本不知道该说"确认"还是"取消"（长播报后半段被截掉的典型事故）。
+        if self._unanswered_question and self._question_replayed < 1:
+            self._question_replayed += 1
+            logger.info("问句被打断，1.5 秒后补播：%s", self._unanswered_question)
+            asyncio.create_task(self._replay_question(self._unanswered_question))
+
+    async def _replay_question(self, question: str):
+        await asyncio.sleep(1.5)
+        # 用户已经开口（或又问出了新问题）就不再补播，避免抢话
+        if self._unanswered_question != question or self._utterance_has_speech:
+            return
+        logger.info("补播被打断的问句：%s", question)
+        await self.tts_queue.put((self.turn_id, question))
+        self._last_reply_turn = self.turn_id
+
+    def _maybe_confirm_candidate(self, text: str) -> str:
+        """用户已经说到具体楼栋号时，不再让他从"附近有多个位置"里挑：
+
+        直接从候选里挑最相近的一个，改成一句确认（"我理解是XXX，对吗？"），
+        用户说"对/是"就把这个候选名发给滴滴。挑不出来就保持原样。
+        """
+        if not text:
+            return text
+        if self._suppress_choice_tail:
+            # 已经改成一句确认了，同一段回复后面拖的"你要选哪个位置？/请说名称或序号："
+            # 不要再播，否则用户听完确认问句又听到一句"请说名称或序号"，不知道答什么。
+            if (
+                any(word in text for word in CHOICE_PROMPT_WORDS)
+                or "哪个位置" in text
+                or "名称或序号" in text
+            ):
+                logger.info("候选已改确认，跳过原候选追问：%s", text)
+                return ""
+            self._suppress_choice_tail = False
+        if not (_LIST_CHOICE.search(text) or _ORIGIN_CHOICE.search(text)):
+            return text
+        utterance = self._last_user_text
+        if not utterance or not _has_building_number(utterance):
+            return text
+        candidates = _extract_candidates(text)
+        picked = _pick_closest_candidate(utterance, candidates)
+        if not picked:
+            return text
+        self._confirm_candidate = picked
+        self._confirm_alternatives = list(candidates)
+        self._awaiting_choice = False
+        self._choice_candidates = []
+        self._suppress_choice_tail = True
+        logger.info("用户已说到具体楼栋（%s），直接确认最相近候选：%s", utterance, picked)
+        return f"我理解是{picked}，对吗？"
+
+    async def _enqueue_reply(self, turn: int, text: str):
+        """信息段和结尾问句分开入队：长播报被打断时，问句还能完整播出去。"""
+        text = self._maybe_confirm_candidate(text)
+        if not text:
+            return
+        info, question = _split_question(text)
+        if info:
+            await self.tts_queue.put((turn, info))
+            self._last_reply_turn = turn
+        if question:
+            self._unanswered_question = question
+            self._question_replayed = 0
+            await self.tts_queue.put((turn, question))
+            self._last_reply_turn = turn
 
     def _drain_tts_queue(self):
         while not self.tts_queue.empty():
@@ -1232,6 +1610,10 @@ class DeviceSession:
         if text:
             self._partial_at = time.monotonic()
             self._asr_text_at = self._partial_at
+            # 通道在正常出字：重建计数归零，重推用的历史语音也没必要留了
+            self._asr_rebuild_count = 0
+            self._asr_notice_shown = False
+            self._replay_ring.clear()
             if self.speaking:
                 logger.info(
                     "播报中收到识别中间结果：%s（距最近有声 %.1fs）",
@@ -1295,10 +1677,25 @@ class DeviceSession:
         )
 
     # ---------------------------------------------------------- 订单在途
+    def _order_alive(self) -> bool:
+        """订单是否还活着：有单号，且状态不是"订单真的结束"。
+
+        两个坑都踩过：
+        1. 不能看 stage == "ordered"——用户多说一句，滴滴就把 stage 退回
+           awaiting_input，订单其实还是 created，订阅会被误停；
+        2. 不能把 aborted 当终态——那是"这轮对话流程被中止"的流程状态，
+           实测 aborted 之后订单 od0EnIbwdxeDy1 仍在正常等接单。
+        真实终态只认订单事件里那些 cancelled/finished 之类的词。
+        """
+        state = agent_last_state(self.flow_key)
+        if not state.get("order_id"):
+            return False
+        status = str(state.get("status") or "").lower()
+        return not (status and any(word in status for word in ORDER_TERMINAL_WORDS))
+
     def _order_in_flight(self) -> bool:
         """是否处于“已下单、还没结束”的阶段。"""
-        state = agent_last_state(self.flow_key)
-        return state.get("stage") == "ordered" and bool(state.get("order_id"))
+        return self._order_alive()
 
     async def _start_order_watch(self):
         """下单后开始订阅司机信息；同一时刻只保留一条订阅。"""
@@ -1336,6 +1733,17 @@ class DeviceSession:
             await asyncio.sleep(ORDER_TIMER_TICK_SECONDS)
             if self.ended:
                 return
+            # 订单已经终结（取消/完成/中止）但事件流没给出可播的文案：
+            # 这里兜底收尾，否则会一直挂着订阅、反复撞上游配额。
+            if not self._order_alive():
+                state = agent_last_state(self.flow_key)
+                logger.info(
+                    "订单已不在途（状态 %s），停止盯单", state.get("status") or "未知"
+                )
+                await self._announce("这一单已经结束了，我先不盯着了。", force=True)
+                await asyncio.sleep(1.0)
+                await self._end_session(force=True)
+                return
             if time.monotonic() - self._order_started_at > ORDER_WATCH_MAX_SECONDS:
                 logger.info("订单在途已超过 %.0f 秒，停止盯单", ORDER_WATCH_MAX_SECONDS)
                 await self._announce(
@@ -1370,6 +1778,11 @@ class DeviceSession:
                         backoff = 1.0
                         if not await self._on_order_event(event):
                             return
+                        if self._order_rate_limited:
+                            # 被限流：拉长间隔，别把配额撞穿
+                            self._order_rate_limited = False
+                            backoff = ORDER_RATE_LIMIT_BACKOFF
+                            break
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
@@ -1379,7 +1792,7 @@ class DeviceSession:
                         backoff,
                     )
                 await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, 10.0)
+                backoff = min(backoff * 2, 60.0)
         finally:
             logger.info("司机信息订阅结束")
 
@@ -1390,6 +1803,13 @@ class DeviceSession:
         status = (event.get("status") or "").strip()
         if created:
             self._order_since = max(self._order_since, created)
+        # 上游把限流错误当成一条订单事件推回来了（taxi_query_order quota exceeded）。
+        # 这不是给用户听的内容，也不能继续按 1 秒重连，否则永远撞配额。
+        lowered = text.lower()
+        if "rate limit" in lowered or "quota" in lowered:
+            logger.warning("订单事件被上游限流，%.0f 秒后再试：%s", ORDER_RATE_LIMIT_BACKOFF, text)
+            self._order_rate_limited = True
+            return True
         if not text:
             return True
         key = (created, text)
@@ -1448,7 +1868,23 @@ class DeviceSession:
         self.last_activity = time.monotonic()
         self._asr_active_at = self.last_activity
         self._asr_text_at = self.last_activity
+        # 通道已经给出终稿：重建计数归零，历史语音不必再重推
+        self._asr_rebuild_count = 0
+        self._asr_notice_shown = False
+        self._replay_ring.clear()
         if text and self.speaking and not self._barging:
+            # 刚刚已经处理过同一句（星辰把一句话吐两遍终稿，第二遍迟到 1~2 秒）：
+            # 那不是抢话，是残句。不忽略的话，每次播报刚开口就被自己上一句掐掉，
+            # 实测"已选择快车。订单确认：…"一个字都没播出去。
+            core_now = text.strip().strip("。！？!?，, ").lower().replace(" ", "")
+            if (
+                core_now
+                and core_now == self._last_handled_clean
+                and time.monotonic() - self._last_handled_at <= 8.0
+            ):
+                logger.info("播报中收到刚处理过的重复终稿，忽略：%s", text)
+                self._utterance_finalized = True
+                return
             # 播报中收到终稿：只有“刚刚确实有人在说话”才算抢话。
             # 设备常把一句话切成两段，第二段的终稿会迟到几秒甚至十几秒
             # （日志里见过"距最近有声 15.2s"），把它当抢话会让每次播报
@@ -1466,6 +1902,19 @@ class DeviceSession:
         self.abort_event.clear()
         # 星辰自己已经给出终稿，就不用再靠静音计时补一刀
         self._utterance_finalized = True
+
+        # 只有用户说方言时才换方言音色：判断要用原始识别文本，
+        # smart_text 已经被翻成普通话，方言特征词全没了
+        raw_for_dialect = getattr(self.asr, "last_raw", "") or text
+        # 规则判不出时才问一次模型（首轮兜底），失败/超时不影响对话
+        label = await agent_arbitrate.judge(
+            raw_for_dialect,
+            lang=getattr(self.asr, "last_lang", ""),
+            current=self._dialect,
+        )
+        if label and label != self._dialect:
+            self._dialect = label
+            logger.info("用户说方言：%s，播报换用音色 %s", label, dialect_voice(label))
 
         core = text.strip().strip("。！？!?，,、 ")
         if len(core) <= 1 and core not in {"是", "好", "对", "行", "要"}:
@@ -1587,6 +2036,13 @@ class DeviceSession:
         logger.info("星辰 ASR 本次识别结束")
         if session is not None and self.asr is session:
             self.asr = None
+            # 上游主动关的连接也要记账，否则统计里的"活跃"只增不减
+            asyncio.create_task(session.close())
+            if self.speaking or self._asr_paused:
+                # 播报期通道被星辰关掉是常态，播完由 _maybe_finish_playback 按需
+                # 重建；这里抢着建只会多一路，正是上游配额被吃光的原因
+                logger.info("播报期识别通道被关闭，播完再按需重建")
+                return
             if self.listening and not self._finalizing:
                 # 星辰在 TTS 忙碌时会以 4003 掐断识别通道，等一秒再建就可能
                 # 把用户正在说的插话整句丢掉。这里立刻重建，断线期间的麦克风
@@ -1602,8 +2058,84 @@ class DeviceSession:
     async def _handle_sentence(self, turn: int, text: str):
         async with self.agent_lock:
             logger.info("本句识别结果（第 %s 轮）：%s", turn, text)
+            # 用户已经开口：之前那句没答完的问句不必再补播了
+            self._unanswered_question = ""
             await self.send_json(xp.stt_message(text, self.session_id))
             clean = text.strip().strip("。！？!?，, ").lower().replace(" ", "")
+            # 同一轮里星辰偶尔把同一句吐两遍终稿（"好的，就是这里从这边出发。" 与
+            # "好的，就从这边出发。"）：第二遍不能再当新的一句处理，否则会按当时的
+            # "等候选"状态把刚确认的起终点整个重置掉（实测反复问起点）。
+            handled_at = time.monotonic()
+            if (
+                turn == self._last_handled_turn
+                and handled_at - self._last_handled_at <= 8.0
+                and clean
+                and (
+                    _same_utterance(clean, self._last_handled_clean)
+                    or _char_overlap(clean, self._last_handled_clean) >= 0.8
+                )
+            ):
+                logger.info("同一轮的重复终稿，忽略：%s", text)
+                return
+            self._last_handled_turn = turn
+            self._last_handled_clean = clean
+            self._last_handled_at = handled_at
+            # 记下用户原话：后面判断"是否已经说到具体楼栋号"要用
+            self._last_user_text = text
+            # 用户开口了：上一段回复的候选追问尾巴不再抑制
+            self._suppress_choice_tail = False
+            # 上一轮网关替用户从"附近有多个位置"里挑好了最相近的一个并问"对吗"：
+            # 用户说"对/是/可以"就直接把这个候选名发给滴滴，不再重复列候选。
+            confirmed = self._confirm_candidate
+            alternatives = self._confirm_alternatives
+            self._confirm_candidate = ""
+            self._confirm_alternatives = []
+            if confirmed:
+                if _is_affirmative(text):
+                    logger.info("按确认候选：%s -> %s", text, confirmed)
+                    text = confirmed
+                    clean = confirmed.strip().strip("。！？!?，, ").lower().replace(" ", "")
+                elif _has_building_number(text):
+                    # 用户改口给了另一个楼栋号：在同批候选里重新挑，再确认一次
+                    repicked = _pick_closest_candidate(text, alternatives)
+                    if repicked and repicked != confirmed:
+                        logger.info("用户改口（%s），重新确认候选：%s", text, repicked)
+                        self._confirm_candidate = repicked
+                        self._confirm_alternatives = alternatives
+                        await self.tts_queue.put((turn, f"我理解是{repicked}，对吗？"))
+                        return
+            # 上一轮在问"选哪个位置"，这句又带"第一个/序号2"：直接按序号取候选。
+            # 这句往往是"就是第一个收集部人啊…"这种粘了一堆噪声的识别结果，
+            # 原样送滴滴只会被当成新的目的地或"没听清"。
+            awaiting_choice = self._awaiting_choice
+            candidates = self._choice_candidates
+            self._awaiting_choice = False
+            if awaiting_choice:
+                index = _option_index(text)
+                if index:
+                    logger.info("按序号选候选：%s -> %s", text, index)
+                    text = index
+                    clean = index
+                else:
+                    picked = _pick_candidate(text, candidates)
+                    if picked:
+                        # 用户说的是候选里的一个（"我从白塘景苑商业街上车"），
+                        # 直接把候选全名发过去。原来把原句发过去，滴滴会拿
+                        # "白糖景苑商业街"重新做地图搜索，又列出一批位置，来回打转。
+                        logger.info("按候选名确认：%s -> %s", text, picked)
+                        text = picked
+                        clean = picked
+                    elif _looks_like_full_trip(clean):
+                        # 滴滴正在等"选哪个候选"，用户却在完整重报一趟新行程
+                        # （"我从龙墩地铁站出发，到九龙医院"）：原样送过去只会得到
+                        # "没听清说的是哪一个"，连续几次就把整个流程 aborted 掉。
+                        # 只有在同时给出起点和终点时才当新行程重置；像
+                        # "好的，就从这边出发"是在确认起点，重置会把刚确认的
+                        # 起点终点一起丢掉（实测反复问起点）。
+                        logger.info("等候选时用户重报起终点（%s），重置流程后重新解析", text)
+                        agent_reset(self.flow_key)
+                        _FLOW_KEEP_UNTIL.pop(self.flow_key, None)
+                        self._asked_origin = False
             if _looks_like_wake(clean):
                 # 只唤醒了设备，没有实际需求：静默忽略，避免播报“抱歉没听清”
                 return
@@ -1620,10 +2152,10 @@ class DeviceSession:
             # 上一轮停在追问（等出发地/等选车型），但这句明显是在说新的目的地
             # （"去苏州园区站"）。必须先把旧流程丢掉，否则滴滴会把它当成对
             # "从哪里出发"的回答，结果起点和终点都变成用户没提过的地点。
-            if (
-                self._asked_origin
-                or time.monotonic() < _FLOW_KEEP_UNTIL.get(self.flow_key, 0.0)
-            ) and _looks_like_new_trip(clean):
+            # 只在"确实在问开放式出发地"时重置：上一轮如果是"您是从A出发吗？"
+            # 这种确认句，用户说"到白塘景苑20幢"是在纠正终点，重置会把已经确认的
+            # 起点一起丢掉，又从头问一遍（实测）。
+            if self._asked_origin and _looks_like_new_trip(clean):
                 logger.info("这句是新目的地（%s），丢弃上一轮未完成的流程", text)
                 agent_reset(self.flow_key)
                 _FLOW_KEEP_UNTIL.pop(self.flow_key, None)
@@ -1659,14 +2191,12 @@ class DeviceSession:
                         if len(pending) >= TTS_MERGE_CHARS:
                             if turn != self.turn_id:
                                 return
-                            await self.tts_queue.put((turn, pending))
-                            self._last_reply_turn = turn
+                            await self._enqueue_reply(turn, pending)
                             pending = ""
                 if buffer.strip() and not self.abort_event.is_set() and turn == self.turn_id:
                     pending += buffer.strip()
                 if pending and not self.abort_event.is_set() and turn == self.turn_id:
-                    await self.tts_queue.put((turn, pending))
-                    self._last_reply_turn = turn
+                    await self._enqueue_reply(turn, pending)
                 self._not_understood_streak = 0
             except AgentNotUnderstood:
                 # 滴滴没听懂：上下文丢了，或者用户在答非所问。先按本地记下的上一句
@@ -1676,8 +2206,7 @@ class DeviceSession:
                     self._not_understood_streak += 1
                     logger.info("智能体没听懂，重新追问上一句：%s", prompt[:20])
                     if not self.abort_event.is_set() and turn == self.turn_id:
-                        await self.tts_queue.put((turn, prompt))
-                        self._last_reply_turn = turn
+                        await self._enqueue_reply(turn, prompt)
                 else:
                     logger.info("连续没听懂，丢弃本地流程，让用户重新说目的地")
                     self._not_understood_streak = 0
@@ -1699,7 +2228,13 @@ class DeviceSession:
             # 设备掉线重连后就认不出上一单还没走完（实测重连后没有恢复播报）。
             state = agent_last_state(self.flow_key)
             # 记下这一轮问的是不是出发地，下一句太含糊时先追问
-            self._asked_origin = bool(state.get("awaiting_input")) and "出发" in spoken
+            # "您是从A出发吗？"这种确认句不算在问出发地：用户回"到XXX"是在
+            # 纠正/补充目的地，不能当新行程把流程清掉。
+            self._asked_origin = (
+                bool(state.get("awaiting_input"))
+                and "出发" in spoken
+                and "吗" not in spoken
+            )
             # 停在追问状态时把流程保留一段时间，供设备重连后接着用
             if state.get("awaiting_input"):
                 _FLOW_KEEP_UNTIL[self.flow_key] = time.monotonic() + FLOW_KEEP_SECONDS
@@ -1709,9 +2244,11 @@ class DeviceSession:
             if not self.abort_event.is_set():
                 if state.get("awaiting_input") is False:
                     self.conversation_done = True
-                # 下单成功后转入“订单在途”：订阅司机接单/到达信息；
-                # 取消或终结后立刻停掉订阅，避免白白挂着 SSE。
-                if state.get("stage") == "ordered":
+                # 下单成功后转入“订单在途”：订阅司机接单/到达信息。
+                # 这里用 _order_alive 而不是 stage == "ordered"：stage 会因为
+                # 用户多说一句就退回 awaiting_input，订单其实还在途。
+                # 订单真终结（取消/完成/中止）才停订阅，避免白白挂着 SSE。
+                if self._order_alive():
                     await self._start_order_watch()
                 else:
                     await self._stop_order_watch()
@@ -1734,7 +2271,7 @@ class DeviceSession:
                 self._tts_busy = False
                 self.tts_queue.task_done()
 
-    async def _tts_stream(self, text: str):
+    async def _tts_stream(self, text: str, voice: str):
         """给星辰合成加超时熔断：首包 5 秒、包间隔 5 秒，超时即放弃本段。
 
         上游 1002 时请求会挂死而不是报错，不设超时的话网关会一直等，设备端
@@ -1746,7 +2283,7 @@ class DeviceSession:
             TTS_FIRST_CHUNK_TIMEOUT_MAX,
             TTS_FIRST_CHUNK_TIMEOUT + len(text) / TTS_FIRST_CHUNK_CHARS_PER_SECOND,
         )
-        iterator = self.tts.synthesize(text).__aiter__()
+        iterator = self.tts.synthesize(text, voice=voice).__aiter__()
         first = True
         while True:
             timeout = first_timeout if first else TTS_CHUNK_TIMEOUT
@@ -1783,14 +2320,29 @@ class DeviceSession:
             )
 
         logger.info("开始播报：%s", text)
+        # 候选点位只念前两个，第三个仍可报序号选
+        text = _trim_candidates(text)
+        # 这轮是不是在让用户挑候选位置：下一句"第一个"要能直接映射成序号
+        candidates = _extract_candidates(text)
+        if candidates:
+            self._choice_candidates = candidates
+            self._awaiting_choice = True
+        elif any(word in text for word in CHOICE_PROMPT_WORDS):
+            self._awaiting_choice = True
+        # 音色跟着用户方言走；同一句话换了音色就不能复用上一版音频
+        voice = dialect_voice(self._dialect)
+        cache_key = (text, voice)
         # 记下这一轮到底说了什么：4G 断线时如果正播到一半，重连后要补播
         self._reply_texts.append(text)
         self._remember_prompt(text)
-        # 文字立刻下发：屏幕上的即时反馈越早越好，音频随后按合成进度推
+        # 文字立刻下发：屏幕上的即时反馈越早越好。用户看到文字就知道设备在等什么、
+        # 可以继续说，不会干等；音频随后按合成进度推。
         await self.frame_queue.put(("text", text, turn, playback_id))
         # 预合成缓存：同一句固定话术（"请告诉我你的出发位置"）第二次出现时，
         # 直接推上次的 opus 帧——省掉一次合成等待。
-        cached = _SPEECH_CACHE.get(text) if len(text) <= SPEECH_CACHE_MAX_CHARS else None
+        cached = (
+            _SPEECH_CACHE.get(cache_key) if len(text) <= SPEECH_CACHE_MAX_CHARS else None
+        )
         if cached:
             for frame in cached:
                 if stale():
@@ -1817,7 +2369,7 @@ class DeviceSession:
         scan = _SilenceScan(rate)
         chunk_prev = 0.0
         chunk_max_gap = 0.0
-        async for pcm in self._tts_stream(text):
+        async for pcm in self._tts_stream(text, voice):
             now_chunk = asyncio.get_running_loop().time()
             if chunk_prev:
                 gap = now_chunk - chunk_prev
@@ -1901,7 +2453,7 @@ class DeviceSession:
             and len(text) <= SPEECH_CACHE_MAX_CHARS
             and len(_SPEECH_CACHE) < SPEECH_CACHE_MAX_ENTRIES
         ):
-            _SPEECH_CACHE[text] = produced
+            _SPEECH_CACHE[cache_key] = produced
         await self.frame_queue.put(
             (
                 "end",
@@ -2048,6 +2600,8 @@ class DeviceSession:
             return True
         self.speaking = False
         self._playback_started = False
+        # 播报结束，恢复推流；通道还活着就不重建
+        self._asr_paused = False
         self._vad_ignore_until = (
             time.monotonic() + VAD_ECHO_GUARD_SECONDS + VAD_POST_PLAYBACK_GUARD_SECONDS
         )
@@ -2119,9 +2673,21 @@ class DeviceSession:
                 self.asr = None
                 asyncio.create_task(stale.close())
                 self._asr_active_at = time.monotonic()
-                # 30 秒内不再自愈，避免把新通道也砍掉
-                self._asr_rebuild_at = time.monotonic() + 30.0
-                self.asr_task = asyncio.create_task(self._open_asr())
+                # 12 秒内不再自愈，避免把新通道也砍掉
+                self._asr_rebuild_at = time.monotonic() + 12.0
+                self.asr_task = asyncio.create_task(
+                    self._open_asr(replay_recent=True)
+                )
+                # 连着两次重建还是一个字的都没吐出来：上游确实病了，
+                # 别让用户继续对着空气说话（原来只在整轮 6 次全失败时才提示，
+                # 而实测多数是"第 2~4 次就建连成功"，永远等不到那句提示）。
+                self._asr_rebuild_count += 1
+                if self._asr_rebuild_count >= 2 and not self._asr_notice_shown:
+                    self._asr_notice_shown = True
+                    logger.warning("识别通道连续 %d 次重建无结果，提示用户", self._asr_rebuild_count)
+                    await self.tts_queue.put(
+                        (self.turn_id, "识别服务暂时不可用，请稍等一下再说。")
+                    )
             if self.ended:
                 continue
             if (

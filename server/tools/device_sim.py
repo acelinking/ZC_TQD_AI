@@ -64,16 +64,23 @@ def make_pcm(seconds: float) -> bytes:
     return bytes(frames)
 
 
-async def make_speech_pcm(text: str) -> bytes:
+async def make_speech_pcm(text: str, voice: str = "") -> bytes:
     """用星辰 TTS 合成真实人声，作为设备上行音频，从而跑通真实识别链路。"""
     from config import Config
-    from telecom.tts import TelecomTtsClient
     from tools.check_voice_loop import resample
 
-    client = TelecomTtsClient(device_uuid="device-sim")
+    # 跟着网关的语音实现走：方言版合成的是方言音色，网关侧才认得出方言
+    if Config.VOICE_PROVIDER == "stream":
+        from telecom.tts_stream import StreamTtsClient
+
+        client = StreamTtsClient(device_uuid="device-sim")
+    else:
+        from telecom.tts import TelecomTtsClient
+
+        client = TelecomTtsClient(device_uuid="device-sim")
     chunks: list[bytes] = []
     try:
-        async for chunk in client.synthesize(text):
+        async for chunk in client.synthesize(text, voice=voice or None):
             chunks.append(chunk)
     finally:
         await client.close()
@@ -416,7 +423,7 @@ async def run(args) -> int:
         cached_speech = b""
         if args.speak:
             print(f"      用星辰 TTS 合成真实人声: {args.speak}")
-            cached_speech = await make_speech_pcm(args.speak)
+            cached_speech = await make_speech_pcm(args.speak, args.voice)
         try:
             while True:
                 turn = len(turns) + 1
@@ -484,6 +491,11 @@ def main():
         help="对话轮数，0 表示麦克风模式一直聊到不说话为止",
     )
     parser.add_argument("--no-play", action="store_true", help="不播放服务端下行语音")
+    parser.add_argument(
+        "--voice",
+        default="",
+        help="合成 --speak 用的音色（如 chengdunv 四川话），默认用网关普通话配置",
+    )
     parser.add_argument(
         "--loopback",
         action="store_true",

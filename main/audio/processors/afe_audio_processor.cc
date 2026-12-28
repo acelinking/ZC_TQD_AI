@@ -39,7 +39,10 @@ void AfeAudioProcessor::Initialize(AudioCodec* codec, int frame_duration_ms, srm
     
     afe_config_t* afe_config = afe_config_init(input_format.c_str(), NULL, AFE_TYPE_VC, AFE_MODE_HIGH_PERF);
     afe_config->aec_mode = AEC_MODE_VOIP_HIGH_PERF;
-    afe_config->vad_mode = VAD_MODE_0;
+    // VAD_MODE_0 最灵敏，播报期残留的回声也常被判成语音，250ms 就误打断。
+    // 现在用 VAD_MODE_3（更保守，噪声基本不触发）：代价是音量很低的用户
+    // 可能打不断，但比"播报被空调声/回声打断、关键问句听不到"好得多。
+    afe_config->vad_mode = VAD_MODE_3;
     afe_config->vad_min_noise_ms = 100;
     if (vad_model_name != nullptr) {
         afe_config->vad_model_name = vad_model_name;

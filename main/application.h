@@ -74,6 +74,13 @@ private:
     EventGroupHandle_t event_group_ = nullptr;
     esp_timer_handle_t clock_timer_handle_ = nullptr;
     esp_timer_handle_t barge_in_timer_handle_ = nullptr;
+    // 掉线自动重连
+    esp_timer_handle_t reconnect_timer_handle_ = nullptr;
+    int reconnect_attempts_ = 0;
+    // 主循环心跳：主任务被阻塞时由时钟定时器比对，长时间不推进就复位自愈
+    volatile uint32_t main_loop_ticks_ = 0;
+    // 进入播报态的时刻：播报刚开始的半秒里回声最强，不参与抢话判定
+    std::chrono::steady_clock::time_point speaking_started_at_;
     volatile DeviceState device_state_ = kDeviceStateUnknown;
     ListeningMode listening_mode_ = kListeningModeAutoStop;
     AecMode aec_mode_ = kAecOff;
