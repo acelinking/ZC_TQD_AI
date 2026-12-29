@@ -339,22 +339,21 @@ void SettingsPageUI::InitializeMenuItems() {
         menu_index++;
     }
     
-    AecMode current_aec = app.GetAecMode();
-    const char* aec_text = (current_aec == kAecOff) ? "开启语音打断" : "关闭语音打断";
-    const lv_img_dsc_t* aec_icon = (current_aec == kAecOff) ? &icon_on : &icon_off;
-    int aec_index = menu_index;
+    // 原来的"开启/关闭语音打断"（AEC 开关）已删除：AEC 固定为设备侧常开，
+    // 避免和下面的单工形态冲突。这里改成 BOOT 键切换（单工/全双工）的启用开关。
+    bool simplex_on = app.IsSimplexMode();
+    const char* simplex_text = simplex_on ? "停止BOOT键切换" : "启用BOOT键切换";
+    const lv_img_dsc_t* simplex_icon = simplex_on ? &icon_off : &icon_on;
+    int simplex_index = menu_index;
     const lv_img_dsc_t* icon_on_ptr = &icon_on;
     const lv_img_dsc_t* icon_off_ptr = &icon_off;
-    AddMenuItem(aec_icon, nullptr, aec_text, lv_color_hex(0xFFA500),
-        [this, aec_index, icon_on_ptr, icon_off_ptr]() {
+    AddMenuItem(simplex_icon, nullptr, simplex_text, lv_color_hex(0xFFA500),
+        [this, simplex_index, icon_on_ptr, icon_off_ptr]() {
             auto& app = Application::GetInstance();
-            AecMode current_aec = app.GetAecMode();
-            app.SetAecMode(current_aec == kAecOff ? kAecOnDeviceSide : kAecOff);
-            AecMode new_aec = app.GetAecMode();
-            const char* new_text = (new_aec == kAecOff) ? "开启语音打断" : "关闭语音打断";
-            const lv_img_dsc_t* new_icon = (new_aec == kAecOff) ? icon_on_ptr : icon_off_ptr;
-            UpdateMenuItemText(aec_index, new_text);
-            UpdateMenuItemIcon(aec_index, new_icon);
+            bool enable = !app.IsSimplexMode();
+            app.SetSimplexMode(enable);
+            UpdateMenuItemText(simplex_index, enable ? "停止BOOT键切换" : "启用BOOT键切换");
+            UpdateMenuItemIcon(simplex_index, enable ? icon_off_ptr : icon_on_ptr);
         });
     menu_index++;
 

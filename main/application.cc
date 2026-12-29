@@ -36,6 +36,12 @@ static constexpr int kBargeInVoicedMs = 300;
 static constexpr int kBargeInSilenceResetMs = 300;
 static constexpr int kBargeInTickIntervalUs = 60000;
 
+// 单工（BOOT 键切换）聆听超时：manual 模式下服务端不会自己收尾，
+// 用户按了 BOOT 不说话、或说完忘了按键时，麦克风会一直开着往上送环境音。
+// 5 秒没有有效语音就按"说完了"处理：发 listen stop 回待命。
+static constexpr int kSimplexListenTimeoutMs = 5000;
+static constexpr int kSimplexListenTickIntervalUs = 500000;
+
 static const char* const STATE_STRINGS[] = {
     "unknown",
     "starting",
@@ -64,11 +70,15 @@ Application::Application() {
     aec_mode_ = kAecOff;
 #endif
 
-    Settings settings("aec", false);
-    int32_t saved_mode = settings.GetInt("mode", -1);
-    if (saved_mode >= 0 && saved_mode <= kAecOnServerSide) {
-        aec_mode_ = static_cast<AecMode>(saved_mode);
-    }
+    Settings settings("aec", true);
+    // AEC 菜单已删除，不再允许用户把 AEC 关掉：两种形态都要求设备侧 AEC 常开
+    // （单工播报期整个 AFE 都不跑，本来就没有回声；聆听期必须有 AEC）。
+    // 老固件在 NVS 里留下的 "aec/mode" 必须清掉，否则升级后仍会带着
+    // kAecOff 运行，变成没有回声消除、还退化成 AutoStop 的聆听模式。
+    settings.EraseKey("mode");
+
+    Settings simplex_settings("simplex", true);
+    simplex_mode_ = simplex_settings.GetBool("enabled", false);
 
     esp_timer_create_args_t clock_timer_args = {
         .callback = [](void* arg) {
@@ -111,6 +121,12 @@ Application::Application() {
                 if (app->protocol_->IsAudioChannelOpened()) {
                     return;
                 }
+                // 单工形态不自动重连：重连等价于自动开麦进聆听，
+                // 用户没按键就收音正好违背了单工的初衷。掉线就回待命等按键。
+                if (app->simplex_mode_) {
+                    ESP_LOGW(TAG, "单工形态掉线，回待命等待按键唤醒");
+                    return;
+                }
                 ESP_LOGW(TAG, "第 %d 次自动重连音频通道", app->reconnect_attempts_);
                 app->StartListening();
             });
@@ -121,6 +137,19 @@ Application::Application() {
         .skip_unhandled_events = true
     };
     esp_timer_create(&reconnect_timer_args, &reconnect_timer_handle_);
+
+    // 单工聆听超时看门狗：每 500ms 看一次有没有有效语音，超时自动收尾
+    esp_timer_create_args_t listen_timeout_timer_args = {
+        .callback = [](void* arg) {
+            Application* app = (Application*)arg;
+            app->Schedule([app]() { app->CheckListenTimeout(); });
+        },
+        .arg = this,
+        .dispatch_method = ESP_TIMER_TASK,
+        .name = "listen_timeout",
+        .skip_unhandled_events = true
+    };
+    esp_timer_create(&listen_timeout_timer_args, &listen_timeout_timer_handle_);
 }
 
 Application::~Application() {
@@ -131,6 +160,10 @@ Application::~Application() {
     if (reconnect_timer_handle_ != nullptr) {
         esp_timer_stop(reconnect_timer_handle_);
         esp_timer_delete(reconnect_timer_handle_);
+    }
+    if (listen_timeout_timer_handle_ != nullptr) {
+        esp_timer_stop(listen_timeout_timer_handle_);
+        esp_timer_delete(listen_timeout_timer_handle_);
     }
     vEventGroupDelete(event_group_);
 }
@@ -344,20 +377,44 @@ void Application::ToggleChatState() {
                 }
             }
 
-            SetListeningMode(aec_mode_ == kAecOff ? kListeningModeAutoStop : kListeningModeRealtime);
+            SetListeningMode(GetDefaultListeningMode());
             // BOOT 键从待命唤醒：和语音唤醒一样先回一句"我来了，请说"。
             // 必须放在 SetListeningMode 之后，否则会被 ResetDecoder() 清掉。
             audio_service_.PlaySound(Lang::Sounds::OGG_HELLO);
         });
     } else if (device_state_ == kDeviceStateSpeaking) {
         Schedule([this]() {
-            AbortSpeaking(kAbortReasonNone);
+            if (simplex_mode_) {
+                // 单工：播报期 AFE 全关，既没有本地 VAD 也没有预录环，
+                // 按 BOOT 等同原来"语音打断之后"的流程：停播、清队列、直接进聆听。
+                audio_service_.ResetDecoder();
+                AbortSpeaking(kAbortReasonWakeWordDetected);
+                SetListeningMode(kListeningModeManualStop);
+            } else {
+                AbortSpeaking(kAbortReasonNone);
+            }
         });
     } else if (device_state_ == kDeviceStateListening) {
         Schedule([this]() {
-            protocol_->CloseAudioChannel();
+            if (simplex_mode_) {
+                // 单工：BOOT 是"我说完了"。只结束这一轮识别，保留 WebSocket，
+                // 下次按键立刻可用，不用重连等连接重建。
+                protocol_->SendStopListening();
+                SetDeviceState(kDeviceStateIdle);
+            } else {
+                protocol_->CloseAudioChannel();
+            }
         });
     }
+}
+
+ListeningMode Application::GetDefaultListeningMode() const {
+    // 单工只能由按键结束这一轮，必须 manual：否则播完会自动回到聆听、
+    // 麦克风自动打开，环境噪音和旁边人说话又会被当成用户输入。
+    if (simplex_mode_) {
+        return kListeningModeManualStop;
+    }
+    return aec_mode_ == kAecOff ? kListeningModeAutoStop : kListeningModeRealtime;
 }
 
 void Application::StartListening() {
@@ -827,12 +884,12 @@ void Application::OnWakeWordDetected() {
         }
         // Set the chat state to wake word detected
         protocol_->SendWakeWordDetected(wake_word);
-        SetListeningMode(aec_mode_ == kAecOff ? kListeningModeAutoStop : kListeningModeRealtime);
+        SetListeningMode(GetDefaultListeningMode());
         // 提示音必须在 SetListeningMode 之后播：进入聆听时 EnableVoiceProcessing(true)
         // 会调用 ResetDecoder() 清空解码队列，先播就被清掉了。
         audio_service_.PlaySound(Lang::Sounds::OGG_HELLO);
 #else
-        SetListeningMode(aec_mode_ == kAecOff ? kListeningModeAutoStop : kListeningModeRealtime);
+        SetListeningMode(GetDefaultListeningMode());
         // 唤醒应答：用"我来了，请说"代替原来的提示音
         audio_service_.PlaySound(Lang::Sounds::OGG_HELLO);
 #endif
@@ -854,7 +911,9 @@ void Application::AbortSpeaking(AbortReason reason) {
 void Application::CheckBargeIn() {
     // 每 60ms 采样一次，累计"有声"时长。短句（"可以""是"）说完就转静音，
     // 按"到点仍在说话"判定永远等不到，这里改成累计——只要凑够 120ms 就认。
-    if (device_state_ != kDeviceStateSpeaking) {
+    // 单工形态没有"语音打断"这个入口：播报期 AFE 全关、抢话定时器也不启动，
+    // 这里再兜一层，防止模式切换瞬间残留的定时器把播报误切了。
+    if (simplex_mode_ || device_state_ != kDeviceStateSpeaking) {
         barge_voiced_ms_ = 0;
         barge_silent_ms_ = 0;
         return;
@@ -904,6 +963,32 @@ void Application::CheckBargeIn() {
     SetDeviceState(kDeviceStateListening);
 }
 
+void Application::CheckListenTimeout() {
+    if (!simplex_mode_ || device_state_ != kDeviceStateListening) {
+        return;
+    }
+    auto now = std::chrono::steady_clock::now();
+    // 有有效语音就重新计时：一句话里的自然停顿不该被切断
+    if (audio_service_.IsVoiceDetected()) {
+        last_voice_at_ = now;
+        return;
+    }
+    if (now - last_voice_at_ < std::chrono::milliseconds(kSimplexListenTimeoutMs)) {
+        return;
+    }
+    ESP_LOGI(TAG, "单工聆听 %d 秒无有效语音，自动结束本轮", kSimplexListenTimeoutMs / 1000);
+    last_voice_at_ = now;
+    Schedule([this]() {
+        if (device_state_ != kDeviceStateListening) {
+            return;
+        }
+        if (protocol_) {
+            protocol_->SendStopListening();
+        }
+        SetDeviceState(kDeviceStateIdle);
+    });
+}
+
 void Application::SetListeningMode(ListeningMode mode) {
     listening_mode_ = mode;
     SetDeviceState(kDeviceStateListening);
@@ -922,7 +1007,8 @@ void Application::SetDeviceState(DeviceState state) {
         barge_voiced_ms_ = 0;
         barge_silent_ms_ = 0;
         barge_last_tick_ = speaking_started_at_;
-        if (barge_in_timer_handle_ != nullptr) {
+        // 单工形态播报期没有 AFE、没有本地 VAD，抢话采样根本不启动
+        if (!simplex_mode_ && barge_in_timer_handle_ != nullptr) {
             esp_timer_stop(barge_in_timer_handle_);
             esp_timer_start_periodic(barge_in_timer_handle_, kBargeInTickIntervalUs);
         }
@@ -935,6 +1021,12 @@ void Application::SetDeviceState(DeviceState state) {
         }
         barge_voiced_ms_ = 0;
         barge_silent_ms_ = 0;
+    }
+    if (previous_state == kDeviceStateListening && state != kDeviceStateListening) {
+        // 离开聆听就停掉单工超时看门狗
+        if (listen_timeout_timer_handle_ != nullptr) {
+            esp_timer_stop(listen_timeout_timer_handle_);
+        }
     }
     device_state_ = state;
     ESP_LOGI(TAG, "STATE: %s", STATE_STRINGS[device_state_]);
@@ -985,16 +1077,33 @@ void Application::SetDeviceState(DeviceState state) {
                 audio_service_.EnableVoiceProcessing(true);
                 audio_service_.EnableWakeWordDetection(false);
             }
+            // 单工：manual 模式下服务端不会自己收尾，这里兜一个"5 秒无有效语音
+            // 就自动结束本轮"，避免用户按了 BOOT 不说话、或说完忘了按键时
+            // 麦克风一直开着往上送环境音。
+            if (simplex_mode_ && listen_timeout_timer_handle_ != nullptr) {
+                last_voice_at_ = std::chrono::steady_clock::now();
+                esp_timer_stop(listen_timeout_timer_handle_);
+                esp_timer_start_periodic(listen_timeout_timer_handle_, kSimplexListenTickIntervalUs);
+            }
             break;
         case kDeviceStateSpeaking:
             display->SetStatus(Lang::Strings::SPEAKING);
 
-            // 播报期间必须保持 AFE 运行：本地语音打断完全依赖它的 VAD。
-            // 原来在非 Realtime 模式会关掉处理，导致播报中说任何话都没有反应。
-            // 上行音频已由 SetUploadPaused(true) 停掉，这里只跑本地处理，不占网络。
-            audio_service_.EnableVoiceProcessing(true);
-            audio_service_.EnableWakeWordDetection(false);
-            audio_service_.ResetDecoder();
+            if (simplex_mode_) {
+                // 单工：播报期 AFE 全关——不取麦克风、不跑 AEC/VAD/NS，
+                // 既省 CPU 又彻底避免"环境噪音、旁边人说话"触发打断。
+                // 打断只认 BOOT 键（见 ToggleChatState 的 Speaking 分支）。
+                audio_service_.EnableVoiceProcessing(false);
+                audio_service_.EnableWakeWordDetection(false);
+                audio_service_.ResetDecoder();
+            } else {
+                // 播报期间必须保持 AFE 运行：本地语音打断完全依赖它的 VAD。
+                // 原来在非 Realtime 模式会关掉处理，导致播报中说任何话都没有反应。
+                // 上行音频已由 SetUploadPaused(true) 停掉，这里只跑本地处理，不占网络。
+                audio_service_.EnableVoiceProcessing(true);
+                audio_service_.EnableWakeWordDetection(false);
+                audio_service_.ResetDecoder();
+            }
             break;
         case kDeviceStateActivating: {
             display->SetEmotion("error");
@@ -1101,9 +1210,9 @@ void Application::WakeWordInvoke(const std::string& wake_word) {
     }
     // Set the chat state to wake word detected
     protocol_->SendWakeWordDetected(wake_word);
-    SetListeningMode(aec_mode_ == kAecOff ? kListeningModeAutoStop : kListeningModeRealtime);
+    SetListeningMode(GetDefaultListeningMode());
 #else
-    SetListeningMode(aec_mode_ == kAecOff ? kListeningModeAutoStop : kListeningModeRealtime);
+    SetListeningMode(GetDefaultListeningMode());
     // Play the pop up sound to indicate the wake word is detected
     audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);
 #endif
@@ -1161,8 +1270,16 @@ void Application::SetAecMode(AecMode mode) {
             break;
         case kAecOnDeviceSide:
             audio_service_.EnableDeviceAec(true);
-            display->ShowNotification(Lang::Strings::RTC_MODE_ON);
-            audio_service_.PlaySound(Lang::Sounds::OGG_AEC_ON);
+            // AEC 在两种形态下都是常开的，但"语音打断"只在现形态有效：
+            // 单工形态播报期 AFE 全关、只能按 BOOT 打断，开机提示音不能
+            // 再报"语音打断已开启"，否则和实际行为矛盾。
+            if (simplex_mode_) {
+                display->ShowNotification("BOOT键切换已启用");
+                audio_service_.PlaySound(Lang::Sounds::OGG_AEC_OFF);
+            } else {
+                display->ShowNotification(Lang::Strings::RTC_MODE_ON);
+                audio_service_.PlaySound(Lang::Sounds::OGG_AEC_ON);
+            }
             break;
         }
 
@@ -1174,6 +1291,40 @@ void Application::SetAecMode(AecMode mode) {
         // If the AEC mode is changed, close the audio channel
         if (protocol_ && protocol_->IsAudioChannelOpened()) {
             protocol_->CloseAudioChannel();
+        }
+    });
+}
+
+void Application::SetSimplexMode(bool enabled) {
+    if (simplex_mode_ == enabled) {
+        return;
+    }
+    simplex_mode_ = enabled;
+    Settings settings("simplex", true);
+    settings.SetBool("enabled", enabled);
+    ESP_LOGI(TAG, "BOOT 键切换形态：%s", enabled ? "启用" : "停止");
+
+    Schedule([this, enabled]() {
+        auto& board = Board::GetInstance();
+        auto display = board.GetDisplay();
+        // 模式决定"播报期跑不跑 AFE""聆听怎么结束"，会话中途切换没有意义：
+        // 直接收尾回待命，避免两种语义混在同一条会话里。
+        if (device_state_ == kDeviceStateListening || device_state_ == kDeviceStateSpeaking) {
+            if (protocol_) {
+                if (device_state_ == kDeviceStateListening) {
+                    protocol_->SendStopListening();
+                } else {
+                    protocol_->SendAbortSpeaking(kAbortReasonNone);
+                }
+            }
+            audio_service_.ResetDecoder();
+            SetDeviceState(kDeviceStateIdle);
+        }
+        // 两种形态都要求设备侧 AEC 常开：单工播报期整个 AFE 都不跑，
+        // 聆听期必须靠 AEC 消掉上一轮播报的残留回声。
+        audio_service_.EnableDeviceAec(true);
+        if (display != nullptr) {
+            display->ShowNotification(enabled ? "已启用BOOT键切换" : "已停止BOOT键切换");
         }
     });
 }

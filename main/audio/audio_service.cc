@@ -351,6 +351,15 @@ void AudioService::AudioInputTask() {
             }
         }
 
+        // 三个事件位全清是正常状态：单工形态播报期 AFE 与唤醒词同时关闭，
+        // 麦克风本来就该停采。这里必须回到 WaitBits 等下一次有活，不能往下走
+        // 到 break——那会把这个任务永久结束，之后整机再也收不到麦克风数据。
+        EventBits_t cur_bits = xEventGroupGetBits(event_group_);
+        if ((cur_bits & (AS_EVENT_AUDIO_TESTING_RUNNING | AS_EVENT_WAKE_WORD_RUNNING |
+                         AS_EVENT_AUDIO_PROCESSOR_RUNNING)) == 0) {
+            continue;
+        }
+
         ESP_LOGE(TAG, "Should not be here, bits: %lx", bits);
         break;
     }

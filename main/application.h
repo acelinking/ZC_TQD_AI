@@ -61,6 +61,9 @@ public:
     void SendMcpMessage(const std::string& payload);
     void SetAecMode(AecMode mode);
     AecMode GetAecMode() const { return aec_mode_; }
+    // 单工 BOOT 键切换形态：播报期 AFE 全关，打断/唤醒只认 BOOT 键
+    void SetSimplexMode(bool enabled);
+    bool IsSimplexMode() const { return simplex_mode_; }
     void PlaySound(const std::string_view& sound);
     AudioService& GetAudioService() { return audio_service_; }
 
@@ -89,6 +92,11 @@ private:
     volatile DeviceState device_state_ = kDeviceStateUnknown;
     ListeningMode listening_mode_ = kListeningModeAutoStop;
     AecMode aec_mode_ = kAecOff;
+    // 单工 BOOT 键切换形态（持久化在 NVS 的 simplex/enabled）
+    bool simplex_mode_ = false;
+    // 单工聆听超时：manual 模式下服务端不会自己收尾，靠这个看门狗兜底
+    esp_timer_handle_t listen_timeout_timer_handle_ = nullptr;
+    std::chrono::steady_clock::time_point last_voice_at_;
     std::string last_error_message_;
     AudioService audio_service_;
 
@@ -102,6 +110,8 @@ private:
 
     void OnWakeWordDetected();
     void CheckBargeIn();
+    void CheckListenTimeout();
+    ListeningMode GetDefaultListeningMode() const;
     void CheckNewVersion(Ota& ota);
     void CheckAssetsVersion();
     void ShowActivationCode(const std::string& code, const std::string& message);
