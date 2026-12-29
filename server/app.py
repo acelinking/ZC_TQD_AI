@@ -9,6 +9,7 @@ import time
 import uuid
 
 import uvicorn
+import numpy as np
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 
 import xiaozhi_protocol as xp
@@ -24,6 +25,7 @@ from orchestrator import arbitrate as agent_arbitrate
 from orchestrator import speculate as agent_speculate
 from orchestrator import subscribe_events as agent_subscribe_events
 from audio.opus_codec import DEVICE_FRAME_MS, OpusDecoder, OpusStreamEncoder
+from voiceprint import DENY_REPLY, SpeakerEmbedder, VoiceprintStore
 from config import Config
 from telecom.asr import stats_text as asr_stats_text
 from telecom.dialect import voice_of as dialect_voice
@@ -445,8 +447,8 @@ IDLE_END_ORDER_SECONDS = 900.0
 # 订单在途最长盯多久（秒）。滴滴侧监控上限是 30 分钟，这里取小，
 # 避免设备麦克风被无限期占着。
 ORDER_WATCH_MAX_SECONDS = 900.0
-# 一直没有新事件时，提醒一次“司机还没接单”
-ORDER_SILENT_REMIND_SECONDS = 480.0
+# 司机迟迟不接单时，每隔这么久问一次"要继续等吗"（用户要求 2 分钟一次）
+ORDER_SILENT_REMIND_SECONDS = 120.0
 # 定时检查间隔（秒）：提醒与盯单上限都靠它驱动
 ORDER_TIMER_TICK_SECONDS = 5.0
 # 主动播报前最多等用户安静多久（秒），等不到就只记日志不播
@@ -463,6 +465,115 @@ ORDER_TERMINAL_WORDS = (
 # 订单查询被上游限流（taxi_query_order quota exceeded）时，别继续按 1 秒重连，
 # 否则会一直撞配额、整条订阅永远拿不到司机信息
 ORDER_RATE_LIMIT_BACKOFF = 30.0
+
+# 声纹：模型 27MB，别在网关启动时加载，第一次真正要用时再读
+_EMBEDDER: SpeakerEmbedder | None = None
+_VOICEPRINTS: VoiceprintStore | None = None
+# 注册时要凑够的语音段数：一句样本太短，三次平均更稳
+VOICEPRINT_ENROLL_SAMPLES = 3
+# 单句音频最多留这么久，防止一直说话把内存撑爆
+MAX_UTTERANCE_PCM = 16000 * 2 * 12
+# 声纹管理口令：只认这几种说法，避免日常聊天误触发。
+# 放宽到"登记…声音/声纹"，因为识别结果常带"一下""我的"这类插入词。
+_ENROLL_OWNER = re.compile(r"^(登记|注册|录入).{0,6}(声音|声纹)")
+_ENROLL_MEMBER = re.compile(r"^添加家人[，,]?\s*(?P<name>.*)$")
+_ENROLL_DROP = re.compile(r"^删除家人[，,]?\s*(?P<name>.*)$")
+_ENROLL_CANCEL = re.compile(r"^取消(登记|注册)$")
+# 对"要继续等吗"的回答：本地消化，不发给滴滴（滴滴流程里没有"继续等待"这一步）
+_WAIT_REPLY = re.compile(r"(继续等|继续等待|再等|等着|等一下|等等|不等了|不用等)")
+# "不等了/不要车了"这类回答其实是要取消，不能和"继续等"混在一起处理
+_WAIT_REFUSE_WORDS = (
+    "不等", "不要等", "不用等", "别等", "不需要等", "不继续等", "不要继续等",
+    "不坐了", "不叫了", "不要车", "不要了", "取消", "退单", "不想要了",
+)
+# 明确要取消订单的说法。问句（"司机取消了吗"）不能算，见 _looks_like_cancel。
+_CANCEL_WORDS = (
+    "取消", "退单", "不要车", "不坐了", "不叫了", "别叫了", "不要了", "不想要了",
+)
+
+
+def _looks_like_cancel(text: str) -> bool:
+    """这句是不是要取消订单；"取消了吗/司机到了吗"这类问句不算。"""
+
+    core = (text or "").strip().strip("。！？!?，,、 ")
+    if not core or len(core) > 16:
+        return False
+    if any(word in core for word in ("吗", "么", "没", "到哪", "多久", "查询", "还有", "怎么")):
+        return False
+    return any(word in core for word in _CANCEL_WORDS)
+# 声纹要有足够长的人声才判得准：CAM++ 在 0.5 秒以下基本是随机分，
+# "是的""可以"这种确认短语会被误判成"不是本人"（实测 0.49 / 0.27）。
+# 低于这个时长不判定，改用本会话已经确认过的身份。
+VOICEPRINT_MIN_JUDGE_SECONDS = 0.9
+# 本会话身份的有效期：这么久内通过过长句，短回复可以直接沿用
+VOICEPRINT_SESSION_TTL_SECONDS = 180.0
+# 设备断线重连会新建一个连接对象，原来的"会话身份"跟着对象一起丢了。
+# 实测重连后一句"不用车了"（人声 0.6 秒）又变成"未确认"，被要求重说。
+# 所以按设备号记最近一次通过的时间，短回复在这个窗口内直接沿用。
+VOICEPRINT_DEVICE_TRUST_SECONDS = 120.0
+_TRUSTED_DEVICES: dict[str, tuple[str, float]] = {}
+
+
+def _device_trust(device_id: str) -> str:
+    """这台设备最近有没有通过过声纹（跨断线重连有效）。"""
+
+    cached = _TRUSTED_DEVICES.get(device_id)
+    if not cached:
+        return ""
+    name, at = cached
+    return name if time.monotonic() - at <= VOICEPRINT_DEVICE_TRUST_SECONDS else ""
+
+
+def _speech_seconds(pcm: bytes) -> float:
+    """估算一段音频里真正有人声的总时长（60ms 一帧，RMS 过 VAD 门限）。"""
+
+    samples = memoryview(pcm).cast("h")
+    frame = 16000 * 60 // 1000
+    total = 0
+    for start in range(0, len(samples) - frame + 1, frame):
+        chunk = samples[start : start + frame]
+        rms = (sum(s * s for s in chunk) / frame) ** 0.5
+        if rms >= VAD_RMS_THRESHOLD:
+            total += 1
+    return total * 0.06
+
+
+def _looks_like_order_query(text: str) -> bool:
+    """问"我的订单/司机接单/取消了没"：必须去查滴滴，不能重新问出发地。"""
+
+    if not text:
+        return False
+    # "帮我叫个车""叫辆快车"是新下单，不是查询
+    if any(word in text for word in ("叫车", "打车", "帮我叫", "叫一辆", "叫个车", "叫辆")):
+        return False
+    return any(
+        word in text
+        for word in (
+            "订单", "接单", "司机", "我的车", "刚才的车", "取消了",
+            "还有没有单", "车到", "还没到", "到哪了",
+        )
+    )
+# 从滴滴回复里扒出起终点，用于"报价前先上屏"的占位文字
+_TRIP_ORIGIN = re.compile(r"起点[:：]?\s*([^，,。；;、]{2,30})")
+_TRIP_DEST = re.compile(r"终点[:：]?\s*([^，,。；;、]{2,30})")
+
+
+def _speaker_embedder() -> SpeakerEmbedder:
+    global _EMBEDDER
+    if _EMBEDDER is None:
+        _EMBEDDER = SpeakerEmbedder(Config.VOICEPRINT_MODEL)
+    return _EMBEDDER
+
+
+def _voiceprint_store() -> VoiceprintStore:
+    global _VOICEPRINTS
+    if _VOICEPRINTS is None:
+        _VOICEPRINTS = VoiceprintStore(
+            Config.VOICEPRINT_DIR,
+            accept=Config.VOICEPRINT_ACCEPT,
+            retry=Config.VOICEPRINT_RETRY,
+        )
+    return _VOICEPRINTS
 # 设备侧不做“说完自动停”，完全等星辰自己的静音判断又偏慢。这里用能量门限
 # 做服务端 VAD：听到过说话后静音 2 秒，就主动给星辰发结束标记，让它立刻出终稿。
 # 1.2 秒实测会把“从苏州园区东沙湖邻里中心到苏州站”从中间切断（前半句先送去
@@ -833,6 +944,9 @@ class DeviceSession:
         self._confirm_alternatives: list[str] = []
         # 候选已改成一句确认：同一段回复后面拖的"你要选哪个位置/请说名称或序号"要丢掉
         self._suppress_choice_tail = False
+        # 最近一次从滴滴回复里扒到的起终点：报价前先上屏用
+        self._trip_origin = ""
+        self._trip_destination = ""
         # 同一轮的重复终稿（星辰常把同一句吐两遍，只差几个字）：记下来过滤
         self._last_handled_turn = -1
         self._last_handled_clean = ""
@@ -845,6 +959,9 @@ class DeviceSession:
         # 设备进入聆听态后会一直推麦克风音频，不能拿“收不到音频”当空闲依据。
         self.last_activity = time.monotonic()
         self.idle_task: asyncio.Task | None = None
+        # 最近一次收到设备上行音频的时间，以及"设备不上行"告警的限流时刻
+        self._last_audio_at = 0.0
+        self._no_audio_notice_at = 0.0
         # 服务端 VAD：判断用户这一句是否已经说完
         self._vad_speaking = False
         self._vad_last_voice = 0.0
@@ -880,6 +997,11 @@ class DeviceSession:
         # 最近 6 秒上行语音：通道重建后整段重推，避免只送半句尾巴
         self._replay_ring = bytearray()
         self._replay_at = 0.0
+        # 声纹：本句音频、本会话已确认的身份、注册中的临时状态
+        self._utterance_pcm = bytearray()
+        self._voiceprint_name = ""
+        self._voiceprint_at = 0.0
+        self._enroll: dict | None = None
         # 用户说过的方言（空 = 还没听出来，播报用普通话）
         self._dialect = ""
         self._speaking_frames = 0
@@ -914,7 +1036,10 @@ class DeviceSession:
         self._order_started_at = 0.0
         self._order_event_at = 0.0
         self._order_rate_limited = False
-        self._order_reminded = False
+        # 订阅被限流后状态未知：这时候不能再说"司机还没接单"
+        self._order_degraded = False
+        # 上一次问"要继续等吗"的时刻：每 2 分钟问一次，用户答"继续等"时也刷新它
+        self._order_last_remind_at = 0.0
         self._announced: set[tuple[int, str]] = set()
         self._announced_plates: set[tuple[str, str]] = set()
         # 是否已经匹配到司机（决定“还没接单”提醒要不要发）
@@ -977,6 +1102,17 @@ class DeviceSession:
                 client_ip = self.ws.client.host if self.ws.client else ""
             except Exception:
                 client_ip = ""
+        # 定位一直取不到时，先看设备到底报了哪些字段：cereg 空说明模组没注册上
+        # （设备走 Wi-Fi 时就是这样），lbs 空说明模组 LBS 没定出来。
+        logger.info(
+            "设备板级信息：carrier=%s csq=%s cereg=%s lbs=%s wifi_scan=%d 个 客户端 IP=%s",
+            board.get("carrier"),
+            board.get("csq"),
+            json.dumps(board.get("cereg") or {}, ensure_ascii=False),
+            json.dumps(board.get("lbs") or {}, ensure_ascii=False),
+            len(board.get("wifi_scan") or []),
+            client_ip or "未知",
+        )
         asyncio.create_task(geo.resolve(self.device_id, board, client_ip))
 
         self.tts = (
@@ -1020,7 +1156,7 @@ class DeviceSession:
                 self.pending_pcm.extend(pcm)
                 del self.pending_pcm[:-MAX_PENDING_ACTIVE_PCM]
                 self._pending_at = time.monotonic()
-        elif self.asr is not None:
+        elif self.asr is not None and not self.asr.is_closed():
             self.asr.push_pcm(pcm)
         elif self.listening or time.monotonic() < self._pending_keep_until:
             # 设备抢话时会先发 abort、再把打断前的预录（1.5 秒）+ 实时音频补发上来，
@@ -1046,6 +1182,7 @@ class DeviceSession:
                 del self._replay_ring[:-MAX_REPLAY_RING_PCM]
             self._replay_at = time.monotonic()
         self._track_speech(pcm)
+        self._last_audio_at = time.monotonic()
         if self.speaking:
             self._speaking_frames += 1
 
@@ -1100,10 +1237,20 @@ class DeviceSession:
             self._vad_last_voice = now
             if not self._utterance_has_speech:
                 self._utterance_peak = 0.0
+                # 新的一句开始：声纹只认这一句的音频，不能混上一句
+                self._utterance_pcm.clear()
             self._utterance_peak = max(self._utterance_peak, rms)
             self._utterance_has_speech = True
             self._utterance_finalized = False
+            if len(self._utterance_pcm) < MAX_UTTERANCE_PCM:
+                self._utterance_pcm.extend(pcm)
             return
+
+        # 一句话里的弱音和停顿也要留下来：声纹必须用连续音频，
+        # 只保留超过阈值的帧会拿到又碎又短的一段，长度不够就直接放弃判定
+        # （实测"声纹完全不起作用"就是这个原因）。
+        if self._vad_speaking and len(self._utterance_pcm) < MAX_UTTERANCE_PCM:
+            self._utterance_pcm.extend(pcm)
 
         if self._vad_speaking and now - self._vad_last_voice >= VAD_HANGOVER_SECONDS:
             self._vad_speaking = False
@@ -1523,10 +1670,24 @@ class DeviceSession:
         self._replay_ring.clear()
         # 设备已经停播：恢复推流，紧接着补发的 1 秒预录要能进识别通道
         self._asr_paused = False
+        # 设备本地打断后会直接回到聆听态（AFE 一直开着，不会再发 listen start），
+        # 网关这边必须把状态对齐，否则重建识别通道会被 listening=False 拦掉
+        self.listening = True
+        self.ended = False
+        self.last_activity = time.monotonic()
         # 设备紧接着会补发打断前 1 秒的预录音频。保护窗口内既不清 pending 缓存，
         # 也要把这段音频收下来（哪怕设备还没来得及发 listen start），
         # 识别通道建好后一起补推，否则用户打断时说的那半句就丢了。
         self._pending_keep_until = time.monotonic() + 3.0
+        # 播报期设备不上行，星辰往往已经把识别通道关掉（播报结束日志里的
+        # "通道需重建"就是这一路）。设备又不会再发 listen start，没人来重建，
+        # 用户打断说的"可以/是"只会堆在缓存里，永远进不了 ASR——这里自己补建。
+        if self.asr is None or self.asr.is_closed():
+            stale = self.asr
+            self.asr = None
+            if stale is not None:
+                asyncio.create_task(stale.close())
+            self.asr_task = asyncio.create_task(self._open_asr())
         # 还没被回答的问句被打断就补播一次：否则用户只看到"聆听中"，
         # 根本不知道该说"确认"还是"取消"（长播报后半段被截掉的典型事故）。
         if self._unanswered_question and self._question_replayed < 1:
@@ -1546,7 +1707,7 @@ class DeviceSession:
     def _maybe_confirm_candidate(self, text: str) -> str:
         """用户已经说到具体楼栋号时，不再让他从"附近有多个位置"里挑：
 
-        直接从候选里挑最相近的一个，改成一句确认（"我理解是XXX，对吗？"），
+        直接从候选里挑最相近的一个，改成一句确认（"请问是XXX吗？"），
         用户说"对/是"就把这个候选名发给滴滴。挑不出来就保持原样。
         """
         if not text:
@@ -1577,13 +1738,20 @@ class DeviceSession:
         self._choice_candidates = []
         self._suppress_choice_tail = True
         logger.info("用户已说到具体楼栋（%s），直接确认最相近候选：%s", utterance, picked)
-        return f"我理解是{picked}，对吗？"
+        return f"请问是{picked}吗？"
 
     async def _enqueue_reply(self, turn: int, text: str):
         """信息段和结尾问句分开入队：长播报被打断时，问句还能完整播出去。"""
         text = self._maybe_confirm_candidate(text)
         if not text:
             return
+        # 记下这句话里的起终点，下一轮发往滴滴前先上屏
+        matched = _TRIP_ORIGIN.search(text)
+        if matched:
+            self._trip_origin = matched.group(1).strip()
+        matched = _TRIP_DEST.search(text)
+        if matched:
+            self._trip_destination = matched.group(1).strip()
         info, question = _split_question(text)
         if info:
             await self.tts_queue.put((turn, info))
@@ -1593,6 +1761,41 @@ class DeviceSession:
             self._question_replayed = 0
             await self.tts_queue.put((turn, question))
             self._last_reply_turn = turn
+
+    async def _push_text_only(self, turn: int, text: str):
+        """只让屏幕上出字、不出声：等待类占位用，避免用户对着黑屏干等。
+
+        走的是和正常播报同一条发送链路，所以文字会在毫秒级上屏；
+        后面真正的回复到达时会在同一条会话里继续显示。
+        """
+        if not text or turn != self.turn_id:
+            return
+        await self.frame_queue.put(("text", text, turn, self._playback_id))
+
+    async def _push_quote_hint(self, text: str):
+        """起终点都确认好、真正发去报价之前，先推一句占位：起点…终点…正在查询价格…"""
+
+        if not text or self._order_alive():
+            return
+        # 取消、查询订单、问司机这类不会重新报价，不要乱推
+        if any(word in text for word in ("取消", "查询", "订单", "司机", "多久")):
+            return
+        likely_quote = any(word in text for word in ("到", "去", "从", "出发", "选", "号"))
+        if not likely_quote:
+            return
+        # 用户这句如果自带"从A到B"，直接用，比缓存新
+        origin, destination = self._trip_origin, self._trip_destination
+        matched = re.match(r".*?从(.{2,20}?)(?:到|去)(.{2,20})$", text)
+        if matched:
+            origin, destination = matched.group(1).strip(), matched.group(2).strip()
+        # 起终点缺一个都不推：还在追问出发地/目的地时就上屏"正在查询价格"，
+        # 用户会以为已经在报价下单了（实测只说了一句目的地就弹这句）。
+        if not (origin and destination):
+            logger.info("起终点还没确认，先不推报价占位：%s", text[:20])
+            return
+        hint = f"起点{origin}，终点{destination}，正在查询价格…"
+        logger.info("报价前占位：%s", hint)
+        await self._push_text_only(self.turn_id, hint)
 
     def _drain_tts_queue(self):
         while not self.tts_queue.empty():
@@ -1706,13 +1909,33 @@ class DeviceSession:
         self._order_since = int(time.time())
         self._order_started_at = time.monotonic()
         self._order_event_at = time.monotonic()
-        self._order_reminded = False
+        # 只在首次进入盯单时起算；重连/重复调用不能把 2 分钟间隔清零，
+        # 否则用户答一句"继续等"就会马上又被问一次
+        if self._order_last_remind_at <= 0:
+            self._order_last_remind_at = time.monotonic()
         self._driver_seen = False
+        self._order_degraded = False
         self._order_task = asyncio.create_task(self._order_watch_loop())
         # 定时检查必须独立成任务：SSE 一旦连上就长期不返回，
         # 把“提醒/上限”放在订阅循环里，会永远等不到执行（实测 240 秒一次都没触发）。
         self._order_timer = asyncio.create_task(self._order_timer_loop())
         logger.info("订单在途：开始订阅司机信息")
+        # 屏幕上先给一句"正在等候司机接单"，别让人对着黑屏等
+        asyncio.create_task(self._push_driver_wait_hint())
+
+    async def _push_driver_wait_hint(self):
+        """下单后立刻上屏：让用户第一时间看到"正在等候司机接单"。
+
+        这句必须排在"已下单"那句回复之后（_start_order_watch 在本轮回复
+        入队后才调用），才会成为屏幕上的最后一条、在聆听中界面继续保留。
+        设备端在聆听态会忽略新的聊天消息，所以只能趁播报中推。
+        """
+
+        await asyncio.sleep(0.2)
+        if self._driver_seen or self._order_task is None:
+            return
+        await self._push_text_only(self.turn_id, "正在等候司机接单，请稍候…")
+        logger.info("已下单：上屏「正在等候司机接单」占位")
 
     async def _stop_order_watch(self):
         current = asyncio.current_task()
@@ -1754,14 +1977,19 @@ class DeviceSession:
                 await self._end_session(force=True)
                 return
             if (
-                not self._order_reminded
-                and not self._driver_seen
-                and time.monotonic() - self._order_event_at
+                not self._driver_seen
+                and time.monotonic() - self._order_last_remind_at
                 > ORDER_SILENT_REMIND_SECONDS
             ):
-                # 已经匹配到司机还问“司机还没接单”会显得很蠢（实测触发过）
-                self._order_reminded = True
-                await self._announce("司机还没接单，要继续等吗？")
+                # 已经匹配到司机还问“司机还没接单”会显得很蠢（实测触发过）。
+                # 每隔 2 分钟问一次，而不是只问一次；用户答完"继续等"后重新计时。
+                self._order_last_remind_at = time.monotonic()
+                if self._order_degraded:
+                    # 订阅被限流/中断，手里根本没有最新状态：这时说"还没接单"
+                    # 就是瞎猜（实测司机已接单还问要不要继续等）。
+                    logger.warning("司机信息订阅不可用，状态未知，跳过“还没接单”提醒")
+                else:
+                    await self._announce("司机还没接单，要继续等吗？")
 
     async def _order_watch_loop(self):
         """SSE 订阅 + 断线重连 + 事件去重。"""
@@ -1791,6 +2019,8 @@ class DeviceSession:
                         type(exc).__name__,
                         backoff,
                     )
+                    # 订阅断了就等于状态未知：这期间不能再说"司机还没接单"
+                    self._order_degraded = True
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 60.0)
         finally:
@@ -1809,9 +2039,12 @@ class DeviceSession:
         if "rate limit" in lowered or "quota" in lowered:
             logger.warning("订单事件被上游限流，%.0f 秒后再试：%s", ORDER_RATE_LIMIT_BACKOFF, text)
             self._order_rate_limited = True
+            # 限流期间状态未知：后面"司机还没接单，要继续等吗"那类提醒必须先闭嘴
+            self._order_degraded = True
             return True
         if not text:
             return True
+        self._order_degraded = False
         key = (created, text)
         if key in self._announced:
             return True
@@ -2055,6 +2288,158 @@ class DeviceSession:
                 self._asr_retry_at = time.monotonic() + 1.0
                 logger.info("识别通道已失效，1 秒后自动重建")
 
+    # ---------------------------------------------------------- 声纹鉴权
+    async def _voiceprint_gate(self, turn: int, text: str, pcm: bytes) -> bool:
+        """身份闸门：返回 True 表示这句话已经被拦下，调用方不要再往下走。
+
+        采用"先 ASR 后丢弃"：文本已经识别出来了，但名册外的人不把文本送进
+        叫车流程，只回一句统一的无权提示。
+        """
+        if not Config.VOICEPRINT_ENABLED:
+            return False
+        store = _voiceprint_store()
+        core = text.strip().strip("。！？!?，, ")
+        if await self._voiceprint_command(turn, core, store):
+            return True
+        if self._enroll is not None:
+            await self._voiceprint_collect(core, pcm, store)
+            return True
+        if not store.load(self.device_id):
+            # 名册还空着：不拦，否则新设备连"登记我的声音"都说不出口
+            return False
+        # 先看这句子到底有多少人声：只说了"是的""可以"时，任何声纹模型都判不准，
+        # 硬判只会把主人拒掉，还会顺手撤销整个会话的身份（后面每句都被拒）。
+        speech = _speech_seconds(pcm)
+        if speech < VOICEPRINT_MIN_JUDGE_SECONDS:
+            fresh = ""
+            if self._voiceprint_name and (
+                time.monotonic() - self._voiceprint_at <= VOICEPRINT_SESSION_TTL_SECONDS
+            ):
+                fresh = self._voiceprint_name
+            else:
+                fresh = _device_trust(self.device_id)
+            logger.info(
+                "本句人声 %.2f 秒，不足以做声纹判定（会话身份：%s，本机信任：%s）",
+                speech,
+                self._voiceprint_name or "未确认",
+                fresh or "无",
+            )
+            if fresh:
+                logger.info("沿用已确认的身份：%s", fresh)
+                return False
+            await self._enqueue_reply(turn, "请把刚才的话说完整一点，我要确认是主人。")
+            return True
+        vector = _speaker_embedder().embed(pcm)
+        if vector is None:
+            # 有人声却提不出特征（罕见）：身份还在就沿用，否则请他重说
+            identity = self._voiceprint_name or _device_trust(self.device_id)
+            logger.info(
+                "本句人声 %.2f 秒但声纹特征提取失败（会话身份：%s）",
+                speech,
+                identity or "未确认",
+            )
+            if identity:
+                return False
+            await self._enqueue_reply(turn, "没听清，请完整说一遍刚才的话，我要确认是主人。")
+            return True
+        match = store.identify(self.device_id, vector)
+        # 每一句都记分数：排查"别人怎么进来的"时，没有分数只能猜
+        logger.info(
+            "声纹分数 %.2f（%s，会话身份：%s）",
+            match.score,
+            match.status,
+            self._voiceprint_name or "未确认",
+        )
+        if match.status in ("owner", "member"):
+            if not self._voiceprint_name:
+                logger.info("声纹通过：%s（%.2f）", match.name, match.score)
+            self._voiceprint_name = match.name
+            self._voiceprint_at = time.monotonic()
+            # 断线重连后新会话对象也能沿用，避免短回复又被当成"未确认"
+            _TRUSTED_DEVICES[self.device_id] = (match.name, self._voiceprint_at)
+            return False
+        if match.status == "retry":
+            logger.info("声纹分数 %.2f 落在中间档，要求复验", match.score)
+            await self._enqueue_reply(turn, "没听清，请再说一遍刚才的话，我要确认是主人。")
+            return True
+        if self._voiceprint_name:
+            logger.info("声纹分数 %.2f 明显不符，撤销本会话的声纹授权", match.score)
+            self._voiceprint_name = ""
+        # 长句都被判成别人，说明换了人：连本机信任一起清掉，
+        # 不然他接着说一句短的就能凭旧信任混进来。
+        _TRUSTED_DEVICES.pop(self.device_id, None)
+        logger.info("声纹未通过（最高分 %.2f），拒绝本次输入：%s", match.score, text[:20])
+        await self._enqueue_reply(turn, DENY_REPLY)
+        return True
+
+    async def _voiceprint_command(self, turn: int, core: str, store) -> bool:
+        """登记/添加/删除口令；返回 True 表示这句话是管理指令，业务不要再处理。"""
+
+        if not core:
+            return False
+        if _ENROLL_CANCEL.match(core):
+            self._enroll = None
+            await self._enqueue_reply(turn, "已经取消登记。")
+            return True
+        if _ENROLL_OWNER.match(core):
+            self._enroll = {"role": "owner", "name": "主人", "vectors": []}
+            await self._enqueue_reply(
+                turn, f"好，请说{VOICEPRINT_ENROLL_SAMPLES}句话让我记住你的声音，第一句请说。"
+            )
+            return True
+        matched = _ENROLL_MEMBER.match(core)
+        if matched:
+            if store.owner(self.device_id) is None:
+                await self._enqueue_reply(turn, "这台设备还没有主人，请主人先说登记我的声音。")
+                return True
+            name = (matched.group("name") or "").strip()
+            if not name:
+                name = f"家人{len(store.members(self.device_id)) + 1}"
+            self._enroll = {"role": "member", "name": name, "vectors": []}
+            await self._enqueue_reply(
+                turn,
+                f"好，请让{name}说{VOICEPRINT_ENROLL_SAMPLES}句话，第一句请说。",
+            )
+            return True
+        matched = _ENROLL_DROP.match(core)
+        if matched:
+            name = (matched.group("name") or "").strip()
+            await self._enqueue_reply(turn, store.remove(self.device_id, name))
+            return True
+        return False
+
+    async def _voiceprint_collect(self, core: str, pcm: bytes, store) -> None:
+        """注册过程中：把每一句的声纹攒起来，凑够再求平均入库。"""
+
+        enroll = self._enroll
+        if enroll is None:
+            return
+        if core.startswith("取消"):
+            self._enroll = None
+            await self._enqueue_reply(self.turn_id, "已经取消登记。")
+            return
+        vector = _speaker_embedder().embed(pcm)
+        if vector is None:
+            await self._enqueue_reply(self.turn_id, "这句话太短了，请再多说几个字。")
+            return
+        enroll["vectors"].append(vector)
+        left = VOICEPRINT_ENROLL_SAMPLES - len(enroll["vectors"])
+        if left > 0:
+            await self._enqueue_reply(self.turn_id, f"好，还有{left}句。")
+            return
+        averaged = np.mean(np.stack(enroll["vectors"]), axis=0)
+        averaged = averaged / (float(np.linalg.norm(averaged)) + 1e-8)
+        reply = store.enroll(self.device_id, enroll["name"], averaged, enroll["role"])
+        role = enroll["role"]
+        name = enroll["name"]
+        self._enroll = None
+        if role == "owner" and store.owner(self.device_id) is not None:
+            self._voiceprint_name = name
+            self._voiceprint_at = time.monotonic()
+            _TRUSTED_DEVICES[self.device_id] = (name, self._voiceprint_at)
+        logger.info("声纹登记完成：%s（%s）", name, role)
+        await self._enqueue_reply(self.turn_id, reply)
+
     async def _handle_sentence(self, turn: int, text: str):
         async with self.agent_lock:
             logger.info("本句识别结果（第 %s 轮）：%s", turn, text)
@@ -2084,6 +2469,35 @@ class DeviceSession:
             self._last_user_text = text
             # 用户开口了：上一段回复的候选追问尾巴不再抑制
             self._suppress_choice_tail = False
+            # 声纹鉴权：名册外的人说到这里就停，不把文本送进叫车流程。
+            # 优先用 VAD 切出来的这一句；打断后紧接着说的话 VAD 在回声保护期里
+            # 不攒音频（实测"可以，可以"拿到 0.00 秒），这种句子退回最近 3 秒
+            # 上行音频，否则等于拿着空音频把声纹判定整个跳过。
+            sentence_pcm = bytes(self._utterance_pcm)
+            self._utterance_pcm.clear()
+            if len(sentence_pcm) < 16000:
+                tail = bytes(self._replay_ring[-16000 * 2 * 3:])
+                if len(tail) > len(sentence_pcm):
+                    sentence_pcm = tail
+            if await self._voiceprint_gate(turn, text, sentence_pcm):
+                return
+            # 用户对"要继续等吗"的回答：本地直接消化，不要发给滴滴。
+            # 滴滴流程里没有"继续等待"这一步，发过去只会回"没听懂"，
+            # 紧接着网关又把同一句问一遍——实测 19 秒内问了两次。
+            # 但"不等了/不要车了"是拒绝等待（要取消），不能当"继续等"处理：
+            # 原来只看"不等"两个字，用户说"不要继续等了"照样回"我继续盯着"。
+            cancelling_now = _looks_like_cancel(clean)
+            if self._order_alive() and (cancelling_now or _WAIT_REPLY.search(clean)):
+                self._order_last_remind_at = time.monotonic()
+                if cancelling_now or any(word in clean for word in _WAIT_REFUSE_WORDS):
+                    logger.info("用户不想再等（%s），转成取消订单", clean)
+                    text = "取消订单"
+                    clean = "取消订单"
+                else:
+                    await self._enqueue_reply(
+                        turn, "好，我继续盯着，有司机接单马上告诉您。"
+                    )
+                    return
             # 上一轮网关替用户从"附近有多个位置"里挑好了最相近的一个并问"对吗"：
             # 用户说"对/是/可以"就直接把这个候选名发给滴滴，不再重复列候选。
             confirmed = self._confirm_candidate
@@ -2102,7 +2516,7 @@ class DeviceSession:
                         logger.info("用户改口（%s），重新确认候选：%s", text, repicked)
                         self._confirm_candidate = repicked
                         self._confirm_alternatives = alternatives
-                        await self.tts_queue.put((turn, f"我理解是{repicked}，对吗？"))
+                        await self.tts_queue.put((turn, f"请问是{repicked}吗？"))
                         return
             # 上一轮在问"选哪个位置"，这句又带"第一个/序号2"：直接按序号取候选。
             # 这句往往是"就是第一个收集部人啊…"这种粘了一堆噪声的识别结果，
@@ -2176,6 +2590,16 @@ class DeviceSession:
             self._spec_fp = ""
             self._spec_done_text = ""
             self._logged_partial = ""
+            # 滴滴要花近 1 秒才返回，先把起终点和"正在查询价格"上屏
+            await self._push_quote_hint(clean)
+            # 订单类问句：不管本地还记不记得这单，都先让滴滴查当下状态。
+            # 换会话/重连后本地上下文没了，原句发过去会被当成新行程、反问出发地（实测）。
+            # 取消/退单不是查询，不能改写成"查询订单"——那样永远取消不掉。
+            cancelling = _looks_like_cancel(clean)
+            if _looks_like_order_query(clean) and not cancelling:
+                logger.info("识别为订单查询，改为向滴滴查询当下订单：%s", clean)
+                text = "查询订单"
+                self._asked_origin = False
             try:
                 async for piece in agent_reply(
                     text, self.device_id, self.flow_key, intent_fp=intent_fp
@@ -2602,6 +3026,11 @@ class DeviceSession:
         self._playback_started = False
         # 播报结束，恢复推流；通道还活着就不重建
         self._asr_paused = False
+        logger.info(
+            "播报结束，恢复推流（本段上行 %d 帧，通道%s）",
+            self._speaking_frames,
+            "可用" if (self.asr is not None and not self.asr.is_closed()) else "需重建",
+        )
         self._vad_ignore_until = (
             time.monotonic() + VAD_ECHO_GUARD_SECONDS + VAD_POST_PLAYBACK_GUARD_SECONDS
         )
@@ -2641,16 +3070,35 @@ class DeviceSession:
         """
         while True:
             await asyncio.sleep(1.0)
+            # 设备到底有没有在上行：聆听中却长时间一帧都没有，说明卡在设备侧
+            # （麦克风没恢复/上行断了），跟识别通道无关，日志里必须能区分开。
+            if (
+                self.listening
+                and not self.speaking
+                and self._last_audio_at
+                and time.monotonic() - self._last_audio_at > 8.0
+                and time.monotonic() >= self._no_audio_notice_at
+            ):
+                self._no_audio_notice_at = time.monotonic() + 8.0
+                logger.warning(
+                    "聆听中已 %.0f 秒没有收到设备上行音频（设备侧没在推流）",
+                    time.monotonic() - self._last_audio_at,
+                )
             # 聆听期间必须有识别通道：被星辰拒绝后在这里持续补建。
             # 播报期间不补建：设备不上行，建了也只会闲置到被星辰关掉。
             if (
                 self.listening
                 and not self.speaking
-                and self.asr is None
+                and (self.asr is None or self.asr.is_closed())
                 and not self._finalizing
                 and not self._opening_asr
                 and time.monotonic() >= self._asr_retry_at
             ):
+                if self.asr is not None:
+                    # 看着还在、其实已经关了（播报期被 TTS 抢占）：换一条新的
+                    stale = self.asr
+                    self.asr = None
+                    asyncio.create_task(stale.close())
                 self.asr_task = asyncio.create_task(self._open_asr())
             # 通道看着还在、实际已经僵死（4G 空闲久了服务端悄悄断开，我们收不到
             # close 帧）：用户已经在说话、音频也在推，通道却长时间没有任何回应，

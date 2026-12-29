@@ -26,6 +26,16 @@
 #define TAG "Application"
 
 
+// 播报期抢话判定：按 60ms 采样累计"有声"时长，累计到 300ms 才认抢话。
+// 120ms 太小：车里一句"嗯"、乘客说话、路面噪声都能让 VAD 有声 2~3 帧，
+// 实测把"严师傅已接单…""司机还有 X 分钟"这类关键播报切在开头一两秒。
+// 300ms 仍能打断 `可以/好的`（350~500ms），`是`这种单字会漏，但保证不误切。
+// 单帧（60ms）噪声凑不够，播报起头 500ms 内回声最重，仍不参与判定。
+static constexpr int kBargeInGuardMs = 500;
+static constexpr int kBargeInVoicedMs = 300;
+static constexpr int kBargeInSilenceResetMs = 300;
+static constexpr int kBargeInTickIntervalUs = 60000;
+
 static const char* const STATE_STRINGS[] = {
     "unknown",
     "starting",
@@ -464,10 +474,8 @@ void Application::Start() {
     /* Start the clock timer to update the status bar */
     esp_timer_start_periodic(clock_timer_handle_, 1000000);
 
-    // 播报中被用户打断：VAD 判定为语音后还要连续保持 500ms 才算，
-    // 避免喇叭回声残留或咳嗽把回答切掉。250ms 实测太短：车辆信息播报
-    // 只播了 1.5 秒就被自己的回声打断（服务端同时段麦克风 RMS 只有 17，
-    // 用户根本没说话）。真人抢话都会持续半秒以上，500ms 不影响打断手感。
+    // 播报中被用户打断：播报期间设备不上行，只能靠 AEC 之后的本地 VAD。
+    // 这里只负责每 60ms 采样一次，判定逻辑在 CheckBargeIn 里按累计时长做。
     esp_timer_create_args_t barge_in_timer_args = {
         .callback = [](void* arg) {
             auto app = (Application*)arg;
@@ -732,18 +740,9 @@ void Application::MainEventLoop() {
             if (device_state_ == kDeviceStateListening) {
                 auto led = Board::GetInstance().GetLed();
                 led->OnStateChanged();
-            } else if (device_state_ == kDeviceStateSpeaking) {
-                // 播报刚起头这 500ms 里扬声器回声最强，整段不参与抢话判定
-                auto since_start = std::chrono::steady_clock::now() - speaking_started_at_;
-                bool settled = since_start > std::chrono::milliseconds(500);
-                // 播报中用户开口：先确认语音持续，再本地打断，不等服务器
-                if (audio_service_.IsVoiceDetected() && settled) {
-                    esp_timer_stop(barge_in_timer_handle_);
-                    esp_timer_start_once(barge_in_timer_handle_, 500 * 1000);
-                } else {
-                    esp_timer_stop(barge_in_timer_handle_);
-                }
             }
+            // 播报期的抢话判定交给 barge_in 定时器按 60ms 采样累计：
+            // 短句说完立刻转静音，若跟着 VAD 事件一次性计时，窗口永远凑不满。
         }
 
         if (bits & MAIN_EVENT_SCHEDULE) {
@@ -853,23 +852,53 @@ void Application::AbortSpeaking(AbortReason reason) {
 }
 
 void Application::CheckBargeIn() {
-    // 500ms 确认窗口到期：仍在播报且用户还在说话，才判定为抢话
-    if (device_state_ != kDeviceStateSpeaking || !audio_service_.IsVoiceDetected()) {
+    // 每 60ms 采样一次，累计"有声"时长。短句（"可以""是"）说完就转静音，
+    // 按"到点仍在说话"判定永远等不到，这里改成累计——只要凑够 120ms 就认。
+    if (device_state_ != kDeviceStateSpeaking) {
+        barge_voiced_ms_ = 0;
+        barge_silent_ms_ = 0;
         return;
     }
+    auto now = std::chrono::steady_clock::now();
     // 播报刚起头时扬声器回声最重，这段时间内的判定一律作废
-    if (std::chrono::steady_clock::now() - speaking_started_at_ <=
-        std::chrono::milliseconds(500)) {
+    if (now - speaking_started_at_ <= std::chrono::milliseconds(kBargeInGuardMs)) {
+        barge_voiced_ms_ = 0;
+        barge_silent_ms_ = 0;
+        barge_last_tick_ = now;
         return;
     }
-    ESP_LOGI(TAG, "播报中用户开口，本地立即打断播报");
+    int elapsed_ms = static_cast<int>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - barge_last_tick_).count());
+    barge_last_tick_ = now;
+    if (elapsed_ms < 0) {
+        elapsed_ms = 0;
+    } else if (elapsed_ms > 200) {
+        // 主任务被拖慢时不要把整段空档都算成有声
+        elapsed_ms = 200;
+    }
+    if (audio_service_.IsVoiceDetected()) {
+        barge_voiced_ms_ += elapsed_ms;
+        barge_silent_ms_ = 0;
+    } else {
+        barge_silent_ms_ += elapsed_ms;
+        // 说完了：停顿够久才清零，一句话里的自然停顿不算分开
+        if (barge_silent_ms_ >= kBargeInSilenceResetMs) {
+            barge_voiced_ms_ = 0;
+        }
+    }
+    if (barge_voiced_ms_ < kBargeInVoicedMs) {
+        return;
+    }
+    ESP_LOGI(TAG, "播报中用户开口（累计有声 %dms），本地立即打断播报", barge_voiced_ms_);
+    barge_voiced_ms_ = 0;
+    barge_silent_ms_ = 0;
     // 先清掉解码/播放队列里还没播的音频
     audio_service_.ResetDecoder();
     // 通知服务端作废本轮还没推完的回复。这一步必须发在补发音频之前：
     // 服务端要收到 abort 才会把这一轮状态清掉、重新接受设备上行，
     // 顺序反过来的话补发的那 1 秒会被服务端当成播报期的残留丢掉。
     AbortSpeaking(kAbortReasonWakeWordDetected);
-    // 把播报期攒下的最近 1 秒麦克风音频整段补发：WebRTC VAD 要 250ms 才确认
+    // 把播报期攒下的最近 1 秒麦克风音频整段补发：VAD 要 250ms 才确认
     // 有人说话，不补这一段的话用户打断时说的"第一个"到 ASR 只剩一个"个"。
     audio_service_.FlushPrerollToEncodeQueue();
     SetDeviceState(kDeviceStateListening);
@@ -889,8 +918,23 @@ void Application::SetDeviceState(DeviceState state) {
     auto previous_state = device_state_;
     if (state == kDeviceStateSpeaking && previous_state != kDeviceStateSpeaking) {
         speaking_started_at_ = std::chrono::steady_clock::now();
+        // 抢话采样随播报一起开始：每 60ms 累计一次 VAD 有声时长
+        barge_voiced_ms_ = 0;
+        barge_silent_ms_ = 0;
+        barge_last_tick_ = speaking_started_at_;
+        if (barge_in_timer_handle_ != nullptr) {
+            esp_timer_stop(barge_in_timer_handle_);
+            esp_timer_start_periodic(barge_in_timer_handle_, kBargeInTickIntervalUs);
+        }
         // 能进入播报说明链路是通的，重连计数清零
         reconnect_attempts_ = 0;
+    } else if (previous_state == kDeviceStateSpeaking && state != kDeviceStateSpeaking) {
+        // 已经离开播报（本地打断或播完），停掉抢话采样
+        if (barge_in_timer_handle_ != nullptr) {
+            esp_timer_stop(barge_in_timer_handle_);
+        }
+        barge_voiced_ms_ = 0;
+        barge_silent_ms_ = 0;
     }
     device_state_ = state;
     ESP_LOGI(TAG, "STATE: %s", STATE_STRINGS[device_state_]);

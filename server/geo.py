@@ -1,15 +1,17 @@
-"""把 CAT1 基站信息换算成城市/坐标，供起点预填使用。
+"""把设备上报的定位信息换成城市/坐标，供起点预填使用。
 
-固件在 websocket hello 里带上了 ML307 的板级信息（cereg 的 tac/ci、csq、imei），
-这里调高德「智能硬件定位」接口换成经纬度：
-    https://apilocate.amap.com/position
-该接口需要在高德控制台给 Key 开通"智能硬件定位"服务，否则返回
-INSUFFICIENT_PRIVILEGES(10012)。
+按可信度依次尝试：
+1. 模组 LBS：4G 模式下 ML307 注册到网络后，hello 里的 lbs 字段（经纬度）；
+2. 腾讯「智能硬件定位」：hello 里的 wifi_scan（周边 AP 的 BSSID+RSSI），
+   Wi-Fi 模式用它，接口 POST https://apis.map.qq.com/ws/location/v1/network ；
+3. 公网 IP：只给城市，不取坐标，不能当起点。
 
-设备公网 IP 定位默认关闭：实测 4G 出口 IP 在合肥，设备却在苏州，会把城市预填错。
-定位结果只用于"预填城市"和"问一句是不是从这出发"，绝不直接当成具体上车点。
+高德的服务一律不调用（智能硬件定位和逆地理都没开通）。有坐标时城市可能为空，
+起点候选交给滴滴自己的 tools 反查——它给出的位置列表就是发单可用的点位。
 """
 
+import hashlib
+import json
 import logging
 import time
 from dataclasses import dataclass, field
@@ -55,29 +57,6 @@ def get(device_id: str) -> GeoInfo | None:
     return info
 
 
-def _result_of(data: dict) -> dict:
-    """高德返回的 result 可能是对象也可能是数组，统一取第一个有效结果。"""
-
-    result = data.get("result")
-    if isinstance(result, list):
-        for item in result:
-            if isinstance(item, dict):
-                return item
-        return {}
-    return result if isinstance(result, dict) else {}
-
-
-def _parse_pair(location: str) -> tuple[float, float] | None:
-    try:
-        lng_text, lat_text = str(location).split(",")[:2]
-        lng, lat = float(lng_text), float(lat_text)
-    except (ValueError, TypeError):
-        return None
-    if lng == 0 and lat == 0:
-        return None
-    return lng, lat
-
-
 def _signal_dbm(csq: object) -> int:
     """CSQ(0~31) 换成 bts 需要的 dBm：正信号强度 * 2 - 113。"""
 
@@ -101,30 +80,8 @@ def _bts_of(board: dict) -> str:
     return f"460,{mnc},{tac},{ci},{_signal_dbm(board.get('csq'))}"
 
 
-async def _city_of(lng: float, lat: float) -> str:
-    """用高德逆地理把坐标换成城市（模组 LBS 只给经纬度，没有城市）。"""
-
-    key = Config.AMAP_KEY
-    if not key:
-        return ""
-    params = {"key": key, "location": f"{lng:.6f},{lat:.6f}", "extensions": "base"}
-    try:
-        response = await _client.get(
-            "https://restapi.amap.com/v3/geocode/regeo", params=params
-        )
-        response.raise_for_status()
-        data = response.json()
-    except (httpx.HTTPError, ValueError):
-        return ""
-    component = ((data.get("regeocode") or {}).get("addressComponent") or {})
-    city = component.get("city")
-    if isinstance(city, list) or not city:
-        city = component.get("province")
-    return str(city or "").strip()
-
-
 async def _locate_by_lbs(board: dict) -> GeoInfo | None:
-    """优先用模组自带的 AT+MLBSLOC 结果（method=40 走中移 OneOs，免 key）。"""
+    """只认模组自带的 AT+MLBSLOC 结果（method=40 走中移 OneOs，免 key）。"""
 
     lbs = board.get("lbs") or {}
     try:
@@ -137,49 +94,102 @@ async def _locate_by_lbs(board: dict) -> GeoInfo | None:
     return GeoInfo(lng=lng, lat=lat, has_coord=True, source="模组 LBS")
 
 
-async def _locate_by_cell(board: dict) -> GeoInfo | None:
-    key = Config.AMAP_KEY
-    bts = _bts_of(board)
-    if not key or not bts:
+def _tencent_sig(path: str, params: dict, sk: str) -> str:
+    """腾讯 WebService POST 签名：md5(路径 + "?" + 按字段名升序的 body + SK)。
+
+    规则来自官方「签名校验方法」：一级字段名按 a-z 排序，拼成 k=v&k=v，
+    值用未编码的原始数据（数组/对象按紧凑 JSON 文本），最后拼 SK 做 md5。
+    签名只放 URL 的 sig 参数，body 还是原样的 JSON。
+    """
+
+    parts = []
+    for name in sorted(params):
+        value = params[name]
+        if isinstance(value, (list, dict)):
+            text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        else:
+            text = str(value)
+        parts.append(f"{name}={text}")
+    raw = f"{path}?{'&'.join(parts)}{sk}"
+    return hashlib.md5(raw.encode("utf-8")).hexdigest()
+
+
+async def _locate_by_wifi(device_id: str, board: dict) -> GeoInfo | None:
+    """腾讯位置服务「智能硬件定位」：周边 AP 的 BSSID+信号强度换坐标。
+
+    Wi-Fi 模式下 4G 模组没注册、没有 LBS，只能靠这个。固件把开机扫描到的
+    周边 AP 列表（wifi_scan）放进 hello，这里转给腾讯接口：
+        POST https://apis.map.qq.com/ws/location/v1/network
+    单个 AP 定不了位，至少要几个（手机热点在家也够用）。
+    """
+
+    key = Config.TENCENT_LBS_KEY
+    wifi = board.get("wifi_scan") or []
+    if not key or not wifi:
         return None
-    params = {
-        "key": key,
-        "accesstype": "0",  # 0 = 移动网络，1 = WiFi
-        "cdma": "0",
-        "network": "LTE",
-        "bts": bts,
-        "output": "JSON",
-    }
-    imei = str(board.get("imei") or "").strip()
-    if imei:
-        params["imei"] = imei
+    infos: list[dict] = []
+    for item in wifi[:20]:
+        mac = str(item.get("mac") or "").replace(":", "").replace("-", "").strip().lower()
+        if len(mac) != 12:
+            continue
+        try:
+            rssi = int(item.get("rssi"))
+        except (TypeError, ValueError):
+            continue
+        infos.append({"mac": mac, "rssi": rssi})
+    if not infos:
+        return None
+    # 不要传 get_poi=1：它会额外查周边 POI，实测在这个 key 上直接返回
+    # 121「每日调用量已达到上限」，把整个定位请求也一起判失败。
+    # 地址和候选上车点本来就由滴滴的 tools 反查，这里只要坐标。
+    body = {"key": key, "device_id": device_id, "wifiinfo": infos}
+    url = "https://apis.map.qq.com/ws/location/v1/network"
+    sk = Config.TENCENT_LBS_SK
+    if sk:
+        # key 开了签名校验：sig 只放 URL，body 保持原样
+        url += "?sig=" + _tencent_sig("/ws/location/v1/network", body, sk)
     try:
-        response = await _client.get(
-            "https://apilocate.amap.com/position", params=params
-        )
+        response = await _client.post(url, json=body)
         response.raise_for_status()
         data = response.json()
     except (httpx.HTTPError, ValueError) as exc:
-        logger.warning("基站定位请求失败：%s", exc)
+        logger.warning("腾讯 WiFi 定位请求失败：%s", exc)
         return None
-    if str(data.get("status")) != "1":
+    raw_status = data.get("status")
+    status = -1 if raw_status is None else int(raw_status)
+    if status != 0:
+        hint = ""
+        if status == 121:
+            hint = (
+                "；key 当日额度已用尽或为 0（个人开发者「智能硬件定位」默认 0 次/天，"
+                "需企业认证/技术公益额度或在控制台→配额管理分配）"
+            )
+        elif status in (110, 111):
+            hint = "；签名或来源校验未通过，检查 TENCENT_LBS_KEY / TENCENT_LBS_SecretKey"
+        elif status == 347:
+            hint = "；周边 AP 不在腾讯指纹库里，换个位置或等更多热点"
+        elif status == 375:
+            hint = "；请求过频，稍后再试"
         logger.warning(
-            "基站定位未取到结果：%s(%s)", data.get("info"), data.get("infocode")
+            "腾讯 WiFi 定位未取到结果：%s(%s)%s", data.get("message"), status, hint
         )
         return None
-    result = _result_of(data)
-    pair = _parse_pair(result.get("location"))
-    if pair is None:
-        logger.info("基站定位结果没有坐标：%s", str(result)[:120])
+    result = data.get("result") or {}
+    location = result.get("location") or {}
+    try:
+        lng = float(location.get("longitude"))
+        lat = float(location.get("latitude"))
+    except (TypeError, ValueError):
         return None
-    lng, lat = pair
-    city = str(result.get("city") or result.get("province") or "").strip()
+    if lng == 0 and lat == 0:
+        return None
+    ad = result.get("ad_info") or {}
     return GeoInfo(
-        city=city,
+        city=str(ad.get("city") or ad.get("province") or "").strip(),
         lng=lng,
         lat=lat,
         has_coord=True,
-        source=f"CAT1 基站（精度 {result.get('radius') or '?'} 米）",
+        source=f"腾讯 WiFi 定位（精度 {location.get('accuracy') or '?'} 米）",
     )
 
 
@@ -194,14 +204,16 @@ def _is_private(ip: str) -> bool:
     )
 
 
-async def _locate_by_ip(ip: str) -> GeoInfo | None:
+async def _locate_by_ip(ip: str, force: bool = False) -> GeoInfo | None:
     """兜底：设备公网 IP 归属地。只给城市，坐标为 0，不能当起点。
 
     默认关闭（GEO_ALLOW_IP=1 才启用）：4G 出口 IP 常和实际所在地跨省，
     实测设备在苏州、出口 IP 却落在合肥，预填错了比不填更糟。
+    force=True 用于"模组没注册、设备在走 Wi-Fi"的场景：这时 IP 来自家里的
+    宽带，和实际城市一致，用它兜个城市比让滴滴反问"在哪个城市"好。
     """
 
-    if not Config.GEO_ALLOW_IP or _is_private(ip):
+    if not (force or Config.GEO_ALLOW_IP) or _is_private(ip):
         return None
     try:
         response = await _client.get(
@@ -228,21 +240,29 @@ async def resolve(device_id: str, board: dict | None, client_ip: str = "") -> Ge
         return None
     info = await _locate_by_lbs(board or {})
     if info is None:
-        info = await _locate_by_cell(board or {})
+        info = await _locate_by_wifi(device_id, board or {})
     if info is None:
-        info = await _locate_by_ip(client_ip)
+        # 模组没注册（cereg 里没有 tac/ci）通常是设备在走 Wi-Fi：4G 出口 IP
+        # 跨省那套误判不成立，家里的宽带 IP 和实际城市一致，用它兜个城市，
+        # 免得滴滴连"在哪个城市"都要反问一遍。
+        info = await _locate_by_ip(client_ip, force=not _bts_of(board or {}))
     if info is None:
-        # 这次没定位成功（模组 LBS 返回 stat=-1、基站接口又没权限）：
-        # 沿用该设备上次成功的位置，别让起点预填凭空消失。
+        # 这次没定位成功：沿用该设备上次成功的位置，别让起点预填凭空消失。
         cached = get(device_id)
         if cached is not None:
             logger.info(
                 "本次定位失败，沿用上次位置：%s（来源 %s）", cached.city or "未知", cached.source
             )
             return cached
+        # 定位来源全没结果时要说清楚缺什么，否则日志里只有"没找到起点所在的城市"
+        logger.warning(
+            "设备定位失败：lbs=%s wifi 列表=%d 个 cereg=%s ip 定位=%s",
+            bool((board or {}).get("lbs")),
+            len((board or {}).get("wifi_scan") or []),
+            bool((board or {}).get("cereg")),
+            "开启" if Config.GEO_ALLOW_IP else "仅 Wi-Fi 模式兜底",
+        )
         return None
-    if not info.city:
-        info.city = await _city_of(info.lng, info.lat)
     info.at = time.monotonic()
     _DEVICE_GEO[device_id] = info
     logger.info(

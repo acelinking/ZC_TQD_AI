@@ -99,8 +99,14 @@ class Config:
     # 终端设备没有 GPS，由配置注入定位与城市；定位留空则由智能体在对话里追问
     AGENT_DEVICE_LOCATION = os.getenv("AGENT_DEVICE_LOCATION", "")
     AGENT_CITY = os.getenv("AGENT_CITY", "")
-    # 高德 Web 服务 key：用 CAT1 基站（tac/ci）换经纬度；不配则不预填
+    # 高德 Web 服务 key：目前只在 IP 定位里用到（已不调高德逆地理/智能硬件定位）
     AMAP_KEY = os.getenv("AMAP_KEY", "")
+    # 腾讯位置服务 key：Wi-Fi 模式下用周边 AP 的 BSSID 列表换坐标（智能硬件定位）
+    TENCENT_LBS_KEY = os.getenv("TENCENT_LBS_KEY", "")
+    # key 开了签名校验时要填 SK（.env 里叫 TENCENT_LBS_SecretKey）
+    TENCENT_LBS_SK = os.getenv("TENCENT_LBS_SecretKey", "") or os.getenv(
+        "TENCENT_LBS_SK", ""
+    )
     # 设备公网 IP 定位兜底，默认关闭：4G 出口 IP 常与实际所在地跨省
     GEO_ALLOW_IP = _bool("GEO_ALLOW_IP", False)
     # sandbox = 体验版 MCP（不产生真实订单），prod = 正式版
@@ -141,3 +147,18 @@ class Config:
     MOCK_AGENT_REPLY = os.getenv(
         "MOCK_AGENT_REPLY", "好的，已为您叫车，司机大约三分钟后到达。"
     )
+
+    # 服务端声纹鉴权（默认关闭）：一台设备 1 个主人 + 最多 2 个家人，
+    # 名册外的人说话统一回一句无权提示，不把文本送进叫车流程。
+    VOICEPRINT_ENABLED = os.getenv("VOICEPRINT_ENABLED", "0") == "1"
+    _SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
+    VOICEPRINT_MODEL = os.getenv(
+        "VOICEPRINT_MODEL",
+        os.path.join(_SERVER_DIR, "models", "3dspeaker_campplus_sv_zh_cn_16k.onnx"),
+    )
+    VOICEPRINT_DIR = os.getenv(
+        "VOICEPRINT_DIR", os.path.join(_SERVER_DIR, "data", "voiceprints")
+    )
+    # 阈值双档：高于 accept 直接放行，低于 retry 直接拒，中间档复验一次
+    VOICEPRINT_ACCEPT = _float("VOICEPRINT_ACCEPT", 0.72)
+    VOICEPRINT_RETRY = _float("VOICEPRINT_RETRY", 0.55)

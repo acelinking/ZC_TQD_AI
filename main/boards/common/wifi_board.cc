@@ -9,6 +9,9 @@
 #include <freertos/task.h>
 #include <esp_network.h>
 #include <esp_log.h>
+#include <esp_wifi.h>
+#include <cstdio>
+#include <cstdlib>
 
 #include <font_awesome.h>
 #include <wifi_station.h>
@@ -130,6 +133,11 @@ void WifiBoard::StartNetwork() {
         ResetWifiConfiguration();
         return;
     }
+    // 连上之后再触发一次扫描：结果由 WifiStation 的 SCAN_DONE 缓存，
+    // hello 里的 wifi_scan 就是它（异步，不阻塞启动）
+    wifi_scan_config_t scan_config = {};
+    scan_config.show_hidden = true;
+    esp_wifi_scan_start(&scan_config, false);
 }
 
 NetworkInterface* WifiBoard::GetNetwork() {
@@ -155,6 +163,33 @@ const char* WifiBoard::GetNetworkStateIcon() {
     }
 }
 
+// 周边 AP 列表（BSSID+信号强度）：Wi-Fi 模式下没有 4G LBS，服务端拿这份
+// 列表调腾讯「智能硬件定位」换坐标。扫描统一由 WifiStation 的 SCAN_DONE
+// 处理缓存，这里只做序列化——自己再调 esp_wifi_scan_start 会和它的 handler
+// 抢同一份结果，get_ap_num 永远拿到 0（实测就是这样）。
+static std::string BuildWifiScanJson() {
+    const auto& aps = WifiStation::GetInstance().GetScanAps();
+    std::string json = "[";
+    int count = 0;
+    for (const auto& ap : aps) {
+        if (count >= 20) {
+            break;
+        }
+        char item[96];
+        snprintf(item, sizeof(item),
+                 "%s{\"mac\":\"%02x%02x%02x%02x%02x%02x\",\"rssi\":%d}",
+                 count == 0 ? "" : ",", ap.bssid[0], ap.bssid[1], ap.bssid[2],
+                 ap.bssid[3], ap.bssid[4], ap.bssid[5], ap.rssi);
+        json += item;
+        count++;
+    }
+    json += "]";
+    if (count == 0) {
+        ESP_LOGW(TAG, "没有可上报的周边 AP（扫描结果为空）");
+    }
+    return json;
+}
+
 std::string WifiBoard::GetBoardJson() {
     // Set the board type for OTA
     auto& wifi_station = WifiStation::GetInstance();
@@ -167,6 +202,7 @@ std::string WifiBoard::GetBoardJson() {
         board_json += R"("channel":)" + std::to_string(wifi_station.GetChannel()) + R"(,)";
         board_json += R"("ip":")" + wifi_station.GetIpAddress() + R"(",)";
     }
+    board_json += R"("wifi_scan":)" + BuildWifiScanJson() + R"(,)";
     board_json += R"("mac":")" + SystemInfo::GetMacAddress() + R"(")";
     board_json += R"(})";
     return board_json;

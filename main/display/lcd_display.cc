@@ -1091,7 +1091,13 @@ void LcdDisplay::UpdateEmotionByState(DeviceState state) {
     }
     
     if (state == kDeviceStateListening) {
-        if (chat_message_image_ != nullptr) {
+        // 聆听时保留上一句回复的文字：车牌、价格、司机位置这些信息要能一直看着，
+        // 原来一停止播报就把文字隐藏、换成聆听动画，用户只看到"一闪而过"。
+        const char* last_text = chat_message_label_ != nullptr
+                                    ? lv_label_get_text(chat_message_label_)
+                                    : nullptr;
+        bool has_text = last_text != nullptr && strlen(last_text) > 0;
+        if (chat_message_image_ != nullptr && !has_text) {
             chat_message_gif_controller_ = std::make_unique<LvglGif>(&listening);
             
             if (chat_message_gif_controller_->IsLoaded()) {
@@ -1107,9 +1113,15 @@ void LcdDisplay::UpdateEmotionByState(DeviceState state) {
                 ESP_LOGE(TAG, "Failed to load listening GIF");
                 chat_message_gif_controller_.reset();
             }
+        } else if (chat_message_image_ != nullptr) {
+            lv_obj_add_flag(chat_message_image_, LV_OBJ_FLAG_HIDDEN);
         }
         if (chat_message_label_ != nullptr) {
-            lv_obj_add_flag(chat_message_label_, LV_OBJ_FLAG_HIDDEN);
+            if (has_text) {
+                lv_obj_remove_flag(chat_message_label_, LV_OBJ_FLAG_HIDDEN);
+            } else {
+                lv_obj_add_flag(chat_message_label_, LV_OBJ_FLAG_HIDDEN);
+            }
         }
     } else {
         if (chat_message_image_ != nullptr) {

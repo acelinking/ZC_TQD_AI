@@ -81,6 +81,11 @@ private:
     volatile uint32_t main_loop_ticks_ = 0;
     // 进入播报态的时刻：播报刚开始的半秒里回声最强，不参与抢话判定
     std::chrono::steady_clock::time_point speaking_started_at_;
+    // 抢话判定：播报期按 60ms 采样累计"有声"时长。短句说完就转静音，
+    // 用一次性窗口必然漏掉"可以""是"这类两三个字的确认短语。
+    int barge_voiced_ms_ = 0;
+    int barge_silent_ms_ = 0;
+    std::chrono::steady_clock::time_point barge_last_tick_;
     volatile DeviceState device_state_ = kDeviceStateUnknown;
     ListeningMode listening_mode_ = kListeningModeAutoStop;
     AecMode aec_mode_ = kAecOff;
