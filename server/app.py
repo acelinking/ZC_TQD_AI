@@ -27,6 +27,7 @@ from orchestrator import subscribe_events as agent_subscribe_events
 from audio.opus_codec import DEVICE_FRAME_MS, OpusDecoder, OpusStreamEncoder
 from voiceprint import DENY_REPLY, SpeakerEmbedder, VoiceprintStore
 from config import Config
+from telecom.asr import TelecomAsrSession
 from telecom.asr import stats_text as asr_stats_text
 from telecom.dialect import voice_of as dialect_voice
 from telecom.mock import MockAsrSession, MockTtsClient
@@ -63,6 +64,13 @@ if not any(
 logger = logging.getLogger("server")
 
 app = FastAPI(title="xiaozhi-telecom-gateway")
+
+# 方言 ASR 上游（xingAsrStreaming/llm-asr）不可用时会一连上就以 1002 断开，
+# 同 key 的普通话 ASR 仍正常。这里做兜底：先用普通话把话说通，隔一段时间
+# 再试着切回方言，方言恢复了就自动回去。
+_FALLBACK_ASR_CLASS = TelecomAsrSession if Config.VOICE_PROVIDER == "stream" else None
+_ASR_FALLBACK = {"active": False, "probe_at": 0.0, "notice_shown": False}
+ASR_FALLBACK_PROBE_SECONDS = 180.0
 
 SENTENCE_ENDS = "。！？!?；;\n"
 STREAM_FLUSH_CHARS = 80
@@ -284,14 +292,19 @@ def _pick_candidate(text: str, candidates: list[str]) -> str:
             score = 1.4
         else:
             score = _char_overlap(core, candidate)
-            if score >= 0.6:
+            if score >= 0.8:
                 # 长度越接近越可信：用户只说"白塘景苑商业街"，不该选成
                 # "白塘景苑商业街-江浙菜"
                 span = max(len(candidate), len(core), 1)
                 score -= abs(len(candidate) - len(core)) / span * 0.8
         if score > best_score:
             best, best_score = candidate, score
-    return best if best_score >= 0.6 else ""
+    # 只按字面重合度兜底时要更严：用户说"白塘景苑东门"、候选是"白塘景苑商业街"，
+    # 共享"白塘景苑"四个字也能凑到 0.6 以上，会把明确说的门错认成商业街。
+    if len(core) < 6 and sum(1 for c in candidates if core in c) > 1:
+        # 只说了小区名（"白塘景苑"），几个候选都含它：哪一侧没说清，交给智能体再问
+        return ""
+    return best if best_score >= 0.8 else ""
 
 
 # 具体楼栋号：用户已经说到"3幢""20幢""12栋""5号楼"这种能钉死到一栋楼的地址
@@ -1528,6 +1541,14 @@ class DeviceSession:
             return
         self._opening_asr = True
         holder: dict[str, object] = {}
+        # 方言 ASR 挂了就先走普通话兜底；到时间了再试一次方言，通了就切回去
+        use_fallback = False
+        if _FALLBACK_ASR_CLASS is not None and _ASR_FALLBACK["active"]:
+            waited = time.monotonic() - _ASR_FALLBACK["probe_at"]
+            if waited >= ASR_FALLBACK_PROBE_SECONDS:
+                logger.info("兜底已用 %.0f 秒，先试一次方言 ASR", waited)
+            else:
+                use_fallback = True
 
         async def _on_session_end() -> None:
             await self._on_asr_end(holder.get("s"))
@@ -1541,6 +1562,13 @@ class DeviceSession:
                         on_partial=self._on_partial,
                         on_sentence=self._on_sentence,
                         on_end=_on_session_end,
+                    )
+                elif use_fallback and _FALLBACK_ASR_CLASS is not None:
+                    session = _FALLBACK_ASR_CLASS(
+                        on_partial=self._on_partial,
+                        on_sentence=self._on_sentence,
+                        on_end=_on_session_end,
+                        device_uuid=self.device_id,
                     )
                 else:
                     session = AsrSession(
@@ -1560,6 +1588,24 @@ class DeviceSession:
                         exc,
                         attempt + 1,
                     )
+                    if not use_fallback and _FALLBACK_ASR_CLASS is not None:
+                        # 方言通道建不起来：本轮后面的重试直接改用普通话，别让用户干等
+                        use_fallback = True
+                        _ASR_FALLBACK["active"] = True
+                        _ASR_FALLBACK["probe_at"] = time.monotonic()
+                        logger.warning("方言 ASR 建不起来，本次改用普通话 ASR 兜底（%s）", exc)
+                        if (
+                            not _ASR_FALLBACK["notice_shown"]
+                            and self.listening
+                            and not self.speaking
+                        ):
+                            _ASR_FALLBACK["notice_shown"] = True
+                            await self.tts_queue.put(
+                                (
+                                    self.turn_id,
+                                    "方言识别暂时不可用，我先用普通话识别，请用普通话再说一次。",
+                                )
+                            )
                     await asyncio.sleep(0.2 * (attempt + 1))
                     continue
                 if not self.listening or self.asr is not None or self.speaking:
@@ -1602,6 +1648,15 @@ class DeviceSession:
                 self._asr_fail_rounds = 0
                 self._asr_notice_shown = False
                 self._asr_retry_at = 0.0
+                if use_fallback:
+                    if not _ASR_FALLBACK.get("logged"):
+                        _ASR_FALLBACK["logged"] = True
+                        logger.warning("本次识别使用普通话 ASR 兜底（方言通道不可用）")
+                elif _ASR_FALLBACK["active"]:
+                    _ASR_FALLBACK["active"] = False
+                    _ASR_FALLBACK["notice_shown"] = False
+                    _ASR_FALLBACK["logged"] = False
+                    logger.info("方言 ASR 已恢复，切回方言识别")
                 logger.info("星辰 ASR 会话已建立（%s）", asr_stats_text())
                 self._asr_active_at = time.monotonic()
                 if self._deferred_finalize:

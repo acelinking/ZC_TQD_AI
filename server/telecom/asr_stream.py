@@ -91,6 +91,9 @@ class StreamAsrSession:
         # 这一句已经发过普通话翻译版：后面再到的原文就别再发了，
         # 否则同一句会以"原文+普通话+原文"三份拼在一起送给下游
         self._smart_emitted = False
+        # 正在把终稿回调给网关：收尾关通道时不能 cancel 接收任务，
+        # 否则回调会被从中间掐断（终稿已经识别出来却被丢掉，实测"白塘景苑东区东门"就是这样消失的）
+        self._in_callback = False
 
     # ---------- 与 TelecomAsrSession 相同的公共接口 ----------
     def is_closed(self) -> bool:
@@ -316,7 +319,11 @@ class StreamAsrSession:
         if not text or text == self._last_sentence:
             return
         self._last_sentence = text
-        await self._on_sentence(text)
+        self._in_callback = True
+        try:
+            await self._on_sentence(text)
+        finally:
+            self._in_callback = False
 
     async def finish(self, timeout: float = 3.0):
         """设备说完：发完剩余音频和 EOS，等最终结果。"""
@@ -363,9 +370,15 @@ class StreamAsrSession:
             _STATS["close"] += 1
             _STATS["active"] = max(0, _STATS["active"] - 1)
         self._closing = True
-        for task in (self._sender_task, self._receiver_task, self._flush_task):
+        for task in (self._sender_task, self._flush_task):
             if task is not None and not task.done():
                 task.cancel()
+        if self._receiver_task is not None and not self._receiver_task.done():
+            if self._in_callback:
+                # 终稿正在交给网关处理：让它跑完，关闭 ws 后接收循环会自己退出
+                logger.info("收尾时终稿正在处理，等它跑完再关识别通道")
+            else:
+                self._receiver_task.cancel()
         self._sender_task = None
         self._receiver_task = None
         if self._ws is not None:
