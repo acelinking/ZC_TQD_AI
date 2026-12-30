@@ -1,10 +1,9 @@
-import asyncio
+﻿import asyncio
 import json
 import logging
 import logging.handlers
 import os
 import re
-import random
 import time
 import uuid
 
@@ -13,34 +12,32 @@ import numpy as np
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 
 import xiaozhi_protocol as xp
-import geo
+from capabilities import geo
 # 技能与具体智能体由编排层决定，网关这边只认这几个入口
 from orchestrator import NotUnderstood as AgentNotUnderstood
 # 业务错误（预估过期、参数不对等）和"没听懂"不是一回事：前者要把原因播给用户
 from agent.didi import AgentError as AgentBusinessError
+from orchestrator import alive as agent_alive
 from orchestrator import awaiting_input as agent_awaiting_input
 from orchestrator import conversation_id_of as agent_conversation_id
+from orchestrator import event_terminal as agent_event_terminal
+from orchestrator import event_text as agent_event_text
 from orchestrator import last_state as agent_last_state
+from orchestrator import notice as agent_notice
 from orchestrator import reply as agent_reply
 from orchestrator import reset as agent_reset
 from orchestrator import arbitrate as agent_arbitrate
 from orchestrator import speculate as agent_speculate
 from orchestrator import subscribe_events as agent_subscribe_events
-from audio.opus_codec import DEVICE_FRAME_MS, OpusDecoder, OpusStreamEncoder
+from audio.opus_codec import OpusDecoder
 from voiceprint import DENY_REPLY, SpeakerEmbedder, VoiceprintStore
 from config import Config
 
 # 语音通道层的纯函数拆到 gateway/：app.py 只留传输、状态机与队列节奏。
 # 这里沿用原来的下划线名字，调用点不用改。
 from gateway.dsp import (
-    FADE_MS,
+    VAD_ECHO_GUARD_SECONDS,
     VAD_RMS_THRESHOLD,
-    DeClicker as _DeClicker,
-    SilenceScan as _SilenceScan,
-    SilenceSqueeze as _SilenceSqueeze,
-    fade_edges as _fade_edges,
-    first_loud as _first_loud,
-    last_loud as _last_loud,
     speech_seconds as _speech_seconds,
 )
 from gateway.rules import (
@@ -68,20 +65,18 @@ from gateway.rules import (
     option_index as _option_index,
     pick_candidate as _pick_candidate,
     pick_closest_candidate as _pick_closest_candidate,
-    trim_candidates as _trim_candidates,
 )
 from gateway.text import (
     char_overlap as _char_overlap,
     same_utterance as _same_utterance,
-    speakable as _speakable,
     split_question as _split_question,
     take_sentences,
 )
 from telecom.asr import TelecomAsrSession
-from telecom.asr import stats_text as asr_stats_text
 from telecom.dialect import voice_of as dialect_voice
-from telecom.mock import MockAsrSession, MockTtsClient
-
+from telecom.mock import MockTtsClient
+from voice import Listener, Outbound, Speaker
+from voice.playback import FRAME_QUEUE_MAX
 from telecom.asr_stream import StreamAsrSession
 
 # 语音实现二选一：stream = 星辰 Xing-Audio4.0 方言版（能用方言说话/识别），
@@ -115,31 +110,6 @@ logger = logging.getLogger("server")
 
 app = FastAPI(title="xiaozhi-telecom-gateway")
 
-# 识别通道池（Config.ASR_CHANNELS）：主通道建不起来就依次换备用通道。
-# 备用通道生效后记下下标，过 ASR_FALLBACK_PROBE_SECONDS 再试回主通道，
-# 主通道恢复了就自动切回去。
-_ASR_STATE = {"index": 0, "since": 0.0, "logged": False}
-ASR_FALLBACK_PROBE_SECONDS = 180.0
-# 一整池通道（含退避重试）最多花这么久，超了就等下一轮，别让用户对着空气说话
-ASR_POOL_BUDGET_SECONDS = 4.0
-
-
-def _channel_name(channel: dict, index: int) -> str:
-    return str(channel.get("name") or f"通道{index + 1}")
-
-
-def _asr_channel_session(channel: dict, callbacks: dict, device_uuid: str):
-    """按通道的 proto 造会话：binary 走二进制帧，json 走 rec_status 协议。"""
-    proto = str(channel.get("proto") or "binary").strip().lower()
-    cls = TelecomAsrSession if proto == "json" else StreamAsrSession
-    return cls(
-        device_uuid=device_uuid,
-        url=str(channel.get("url") or ""),
-        key=str(channel.get("key") or ""),
-        **callbacks,
-    )
-
-
 # 中间结果要稳定这么久才值得送去预解析（星辰会逐字往外吐，一直在变）
 SPECULATE_STABLE_SECONDS = 0.25
 # 预解析结果的复用时限，超过就当作过期
@@ -153,11 +123,6 @@ TTS_MERGE_CHARS = 60
 MAX_PENDING_PCM = 16000 * 2 * 3 // 2
 # 播报中抢话时用户在说话、通道随时可能被 4003 掐断，这段要留够（6 秒）
 MAX_PENDING_ACTIVE_PCM = 16000 * 2 * 6
-# 缓存音频最多补推这么久以前录的。超过就直接丢掉：实测通道重试期间攒下的旧话
-# （16.7 秒前的"苏州"）被补推后当成用户的最新回答，滴滴据此把"苏州站"当成出发地。
-PENDING_REPLAY_MAX_AGE_SECONDS = 3.0
-# 用户还在说话、通道却被上游掐断时，这段音频是"正在说的话"，补推期限放宽
-PENDING_REPLAY_ACTIVE_MAX_AGE_SECONDS = 8.0
 # 通道被砍掉重建时，光补推"空窗那几百毫秒"没用：句首在被砍掉的旧连接里，
 # 上游只收到半句尾巴，既不出中间结果也不出终稿。这里留最近 6 秒整段语音，
 # 重建后整段重推，让上游从句子开头重新识别（收到识别结果后清空）。
@@ -182,13 +147,7 @@ ORDER_TIMER_TICK_SECONDS = 5.0
 ANNOUNCE_WAIT_SECONDS = 30.0
 # 主动播报前要求用户安静这么久（秒），避免和用户说话叠在一起
 ANNOUNCE_QUIET_SECONDS = 0.6
-# 订单事件里这些状态代表这一单已经结束，播完最后一句就收尾。
-# 注意不要加 aborted：那是"这轮对话流程被中止"的流程状态，不是订单终态，
-# 实测 aborted 之后订单仍在正常等待接单。
-ORDER_TERMINAL_WORDS = (
-    "已完成", "已取消", "已支付", "已到达", "行程结束", "订单完成", "closed", "finished",
-    "cancelled",
-)
+# 订单终态的判定与话术在技能侧（skills/taxi.py）：主控只关心"还在不在途"。
 # 订单查询被上游限流（taxi_query_order quota exceeded）时，别继续按 1 秒重连，
 # 否则会一直撞配额、整条订阅永远拿不到司机信息
 ORDER_RATE_LIMIT_BACKOFF = 30.0
@@ -266,12 +225,6 @@ EARLY_FINALIZE_MIN_CHARS = 6
 # 收尾等终稿的时长：中间结果稳定时只需 1.5 秒，拿不到就用中间结果兜底
 FINISH_TIMEOUT_STABLE = 1.5
 FINISH_TIMEOUT_DEFAULT = 3.0
-# 播报刚结束时麦克风里还有回声残留，这段时间不参与 VAD 判断
-VAD_ECHO_GUARD_SECONDS = 0.6
-# 播报结束后额外再抑制这么久。4G 下设备侧残留回声更明显：
-# 实测播报刚停 2.4 秒就冒出 RMS 660~833 的三次"检测到说话"，
-# 把轮次顶到第 6 轮，导致后续识别全被当成新的一轮。
-VAD_POST_PLAYBACK_GUARD_SECONDS = 0.8
 # 抢话判定：播报中收到 ASR 文本，且最近 2.5 秒内麦克风确实有声音，才中断播报。
 # 星辰的中间结果比说话晚 1 秒以上，窗口太窄会永远判不中。
 BARGE_IN_VOICE_WINDOW = 2.5
@@ -296,52 +249,6 @@ SENTENCE_RESUME_HOLD_SECONDS = 1.2
 # 实测说话峰值 784~5325，回声残留只有 263，门限取 650 即可区分。
 BARGE_IN_RMS = 650
 BARGE_IN_FRAMES = 5
-# 音频推送节奏（相对实时帧时长的系数）。设备解码队列仅 40 帧（2.4 秒），
-# 满了会丢帧；0.99 相当于每分钟多推约 0.6 秒，既不涨满队列也能吸收网络抖动。
-AUDIO_PACE_FACTOR = 0.99
-# 合成端与发送端之间的缓冲上限（帧数）。60ms 一帧，300 帧约 18 秒音频，
-# 用来吸收“星辰合成忽快忽慢”的波动，内存约 0.9MB。
-FRAME_QUEUE_MAX = 300
-# 星辰 TTS 从收到文字到吐出首包音频的最长等待（秒）。合成长度越久首包越晚，
-# 固定 5 秒会把正常但稍慢的整段播报直接丢掉（66 字实测首包就超过 5 秒），
-# 所以按字数放宽：12 秒起，每 20 字加 1 秒，最多 20 秒。
-TTS_FIRST_CHUNK_TIMEOUT = 12.0
-TTS_FIRST_CHUNK_TIMEOUT_MAX = 20.0
-TTS_FIRST_CHUNK_CHARS_PER_SECOND = 20
-# 已经开始出声后，两包音频之间允许的最长间隔（秒），这才代表真的卡死。
-# 星辰偶发卡顿实测约 5 秒（报价长句因此被丢掉半段），放宽到 8 秒续上，
-# 真断连时最多多等 3 秒。
-TTS_CHUNK_TIMEOUT = 8.0
-# 开播前先攒这么多帧（60ms/帧，8 帧约 0.48 秒）。星辰合成实测约 0.95 倍实时，
-# 长句播到尾声会差出 0.7 秒；不预缓冲就会在句子后段断一下。
-# 原来取 15 帧（0.9 秒），实测首帧因此又多等 0.9 秒（距文字下发 1.75 秒才出声）；
-# 报价文案压缩后单段变短，折中取 0.48 秒，首帧提前约 0.45 秒。
-PREBUFFER_FRAMES = 8
-# 预缓冲最长等多久（秒）：短句合成完就直接开播，不能被这个值拖住
-PREBUFFER_MAX_WAIT = 2.0
-# 进入播报后等第一帧音频的最长时间。星辰首包要 1 秒以上，这段时间队列是空的，
-# 绝不能当成“播完了”去下发 tts stop，否则设备退回聆听态，随后到达的整段音频
-# 会被设备丢弃（表现为开头好几句话没有声音）。
-SPEAK_START_TIMEOUT = 15.0
-# 识别通道“看着还在、其实已僵死”的判据（秒）。4G 空闲久了服务端会悄悄断开，
-# 客户端收不到 close 帧；用户说话后通道长时间毫无回应就当它死了重建。
-# 实测那次整整 58 秒没有回应，用户的一句话被完全吞掉，设备一直停在聆听中。
-ASR_IDLE_REBUILD_SECONDS = 12.0
-# 连续建连失败后的退避上限（秒）。原来固定等 2 秒无限重试，实测一小时内
-# 撞了 222 次 1002，把上游配额彻底撞死。
-ASR_RETRY_MAX_DELAY = 30.0
-# 连着一整轮（6 次）都建不起来就告诉用户一句，别让他对着空气反复说话。
-ASR_NOTICE_ROUNDS = 1
-# 同一句"识别服务暂时不可用"最多每分钟说一次：上游抖动往往持续几十秒，
-# 每轮都提示会让设备反复打断用户。
-ASR_NOTICE_COOLDOWN = 60.0
-
-# 固定短话术的预合成缓存：第二次说同一句时直接用上次的 opus 帧，
-# 屏幕显示文字的同时就能出声，不用再等 0.9 秒的星辰合成。
-SPEECH_CACHE_MAX_CHARS = 40
-SPEECH_CACHE_MAX_ENTRIES = 40
-_SPEECH_CACHE: dict[tuple[str, str], list[bytes]] = {}
-
 # 4G 掉线时如果正播到一半，按 device_id 记下这段文字；设备重连后补播一次。
 # 链路断了没法凭空恢复，但至少别让用户漏掉已经报价的内容。
 INTERRUPTED_SPEECH_TTL_SECONDS = 120.0
@@ -351,10 +258,6 @@ _INTERRUPTED_SPEECH: dict[str, tuple[str, float]] = {}
 PENDING_PROMPT_TTL_SECONDS = 600.0
 PENDING_PROMPT_MAX_CHARS = 80
 _PENDING_PROMPTS: dict[str, tuple[str, float]] = {}
-# 两包合成音频间隔超过这么久，说明是星辰那一侧在憋音频（不是我们发得慢）
-TTS_CHUNK_GAP_WARN = 1.0
-# 相邻两帧 Opus 的下发间隔超过这么久，说明发送端被饿住了
-SEND_STALL_WARN = 0.3
 
 
 # 流程保留期：设备离开（回待机/掉线）后，叫车流程在滴滴侧保留这么久，
@@ -399,16 +302,14 @@ class DeviceSession:
         self.asr: StreamAsrSession | TelecomAsrSession | None = None
         self.asr_task: asyncio.Task | None = None
         self.tts_queue: asyncio.Queue[tuple[int, str]] = asyncio.Queue()
-        self.tts_worker: asyncio.Task | None = None
-        self.send_worker: asyncio.Task | None = None
+        # 语音通道层：下行协议/音频发送与播报管道，都不认识业务语义
+        self.out = Outbound(websocket, self.session_id, self.version)
+        self.speaker = Speaker(self, self.out)
+        self.listener = Listener(self)
         self.agent_lock = asyncio.Lock()
-        self.send_lock = asyncio.Lock()
         self.abort_event = asyncio.Event()
         self.speaking = False
         self.listening = False
-        self.timestamp = 0
-        # 音频按帧时长匀速下发的时间点（秒，monotonic）
-        self._next_audio_at = 0.0
         self.pending_replies = 0
         # ASR 会话建立前收到的音频先缓存，就绪后补推，避免用户开口第一句被丢掉
         self.pending_pcm = bytearray()
@@ -538,13 +439,8 @@ class DeviceSession:
         # 设备播放进度比下发慢的那一截，用于收尾前等它播完
         self._device_lag = 0.0
         self._last_audio_end_at = 0.0
-        # 统计：本片段实际下发的帧数与因轮次变化被丢弃的帧数
-        self._frames_sent = 0
+        # 因轮次变化被丢弃的帧数（本段统计）
         self._frames_dropped = 0
-        # 取证：本片段的发送停顿（相邻两帧下发间隔超标）次数与合计时长
-        self._send_stalls = 0
-        self._send_stall_total = 0.0
-        self._last_audio_sent_at = 0.0
         # 本段文字下发时刻，用来量"屏幕出字 → 第一帧音频"这一段
         self._text_sent_at = 0.0
         self.reply_tasks: set[asyncio.Task] = set()
@@ -553,7 +449,6 @@ class DeviceSession:
         self.turn_id = 0
         # 最近一次入队的回复属于哪一轮；新一轮开始时据此判断要不要丢弃旧队列
         self._last_reply_turn: int | None = None
-        self.send_failed = False
         # 播报代号：打断时自增，正在播的那一段会立刻退出
         self._playback_id = 0
         # 合成与发送解耦：合成（星辰约 0.94~1.17 倍实时）先攒进这里，
@@ -569,7 +464,6 @@ class DeviceSession:
         self.ended = False
         # 智能体说这一单已经走完（awaiting_input=False），播完最后一句就收尾
         self.conversation_done = False
-        self.keepalive_task: asyncio.Task | None = None
 
     async def run(self):
         hello = json.loads(await asyncio.wait_for(self.ws.receive_text(), timeout=10))
@@ -577,6 +471,7 @@ class DeviceSession:
             raise RuntimeError("首条消息不是 hello")
 
         self.version = int(hello.get("version") or 1)
+        self.out.version = self.version
         self.device_id = self.device_id or hello.get("client_id", "")
         logger.info("设备已连接: device=%s version=%s", self.device_id, self.version)
         # 固件在 hello 里带上了 CAT1 的 cereg（tac/ci）与 csq/imei，换算成城市/坐标
@@ -617,10 +512,9 @@ class DeviceSession:
                 self.session_id, sample_rate=Config.TELECOM_TTS_SAMPLE_RATE
             )
         )
-        self.tts_worker = asyncio.create_task(self._tts_loop())
-        self.send_worker = asyncio.create_task(self._send_loop())
+        self.speaker.start()
         self.idle_task = asyncio.create_task(self._idle_watchdog())
-        self.keepalive_task = asyncio.create_task(self._keepalive())
+        self.out.start_keepalive()
 
         while True:
             message = await self.ws.receive()
@@ -996,188 +890,19 @@ class DeviceSession:
                 logger.info("重连恢复：流程停在追问，等用户接着说")
                 await self.tts_queue.put((self.turn_id, "我们接着刚才的叫车，你想选哪种车？"))
 
-    async def _pause_asr_for_playback(self):
-        """进入播报：挂起推流，但不关连接。
-
-        以前是直接关掉通道、播报结束再重建：一轮对话里"收尾重建一次、
-        播报关掉再一次"等于每轮建两路，实测一轮打断多的话 3 分钟能建到 11 路，
-        随后上游开始一律以 1002 拒绝新会话（重启网关才恢复）。
-        现在只置挂起标记：播报期的上行帧本来就没有，通道留着下一轮的
-        抢话直接复用；真被星辰关掉了，_maybe_finish_playback 会按需重建。
-        """
-        if self.asr is None:
-            return
-        self._asr_paused = True
-        logger.info("播报开始，挂起识别通道（不关连接，播完继续用）")
-
     async def _open_asr(self, replay_recent: bool = False):
-        # 星辰对新连接不稳定（常以 1002 拒绝握手），失败必须换连接重试；
-        # 否则聆听期间没有识别通道，用户说的话只会堆在缓存里，表现为“没拾音”。
-        # replay_recent=True 表示这是"通道活着却一个字不吐"的自愈重建：
-        # 此时整段最近语音要重推，只补空窗等于永远只送半句话的尾巴。
-        if self._opening_asr:
-            return
-        self._opening_asr = True
-        holder: dict[str, object] = {}
-        channels = Config.ASR_CHANNELS or [{"name": "默认"}]
-        total = len(channels)
-        # 上次成功的通道优先；备用通道用满探测期就回主通道试一次，通了自动切回去
-        start = _ASR_STATE["index"] % total
-        if start and time.monotonic() - _ASR_STATE["since"] >= ASR_FALLBACK_PROBE_SECONDS:
-            logger.info(
-                "备用识别通道已用 %.0f 秒，先试回主通道",
-                time.monotonic() - _ASR_STATE["since"],
-            )
-            start = 0
+        """识别通道由语音通道层维护，这里只做转发。"""
 
-        async def _on_session_end() -> None:
-            await self._on_asr_end(holder.get("s"))
+        await self.listener.open(replay_recent)
 
-        try:
-            deadline = time.monotonic() + ASR_POOL_BUDGET_SECONDS
-            for attempt in range(6):
-                if not self.listening or self.asr is not None:
-                    return
-                if not Config.TELECOM_MOCK and time.monotonic() > deadline:
-                    logger.warning(
-                        "识别通道池 %.0f 秒内没建成，等下一轮退避",
-                        ASR_POOL_BUDGET_SECONDS,
-                    )
-                    break
-                index = (start + attempt) % total
-                channel = channels[index]
-                name = _channel_name(channel, index)
-                if Config.TELECOM_MOCK:
-                    session = MockAsrSession(
-                        on_partial=self._on_partial,
-                        on_sentence=self._on_sentence,
-                        on_end=_on_session_end,
-                    )
-                else:
-                    session = _asr_channel_session(
-                        channel,
-                        {
-                            "on_partial": self._on_partial,
-                            "on_sentence": self._on_sentence,
-                            "on_end": _on_session_end,
-                        },
-                        self.device_id,
-                    )
-                holder["s"] = session
-                t_attempt = time.monotonic()
-                try:
-                    await session.start()
-                except Exception as exc:
-                    logger.warning(
-                        "识别通道「%s」建立失败（耗时 %.1f 秒，第 %d/6 次）：%s",
-                        name,
-                        time.monotonic() - t_attempt,
-                        attempt + 1,
-                        exc,
-                    )
-                    # 备用通道照样听得懂方言，用户不需要知道切换这回事：
-                    # 播一句"通道有问题"只会打断他，还白花一次合成与播报时间
-                    await asyncio.sleep(0.15 + random.uniform(0, 0.15))
-                    continue
-                if not self.listening or self.asr is not None or self.speaking:
-                    # 收尾过程中用户又开始说话，或者已经进入播报（播报期不上行），
-                    # 多开的那条会话直接丢掉
-                    await session.close()
-                    return
-                self.asr = session
-                # 把会话建立期间缓存的音频补进去。
-                # 但缓存音频如果已经过期（通道重试期间攒的旧话），补推进去会被
-                # 当成用户的最新回答：实测 16.7 秒前的"苏州"被当成出发地，
-                # 滴滴据此搜出"苏州站"当起点。过期的直接丢掉。
-                if replay_recent and self._replay_ring:
-                    # 自愈重建：用户这几秒说的话整段重推，让上游从句子开头重新识别
-                    logger.info(
-                        "重建补推最近 %.1f 秒整段语音（空窗缓存 %.1f 秒已并入）",
-                        len(self._replay_ring) / 32000,
-                        len(self.pending_pcm) / 32000,
-                    )
-                    session.push_pcm(bytes(self._replay_ring))
-                    self.pending_pcm.clear()
-                elif self.pending_pcm:
-                    age = time.monotonic() - self._pending_at
-                    # 用户话说到一半、通道被 4003 掐断重建的：这段是他正在说的话，
-                    # 放宽期限也要补推；说完的话才按 3 秒上限丢，避免旧话被当成新回答
-                    limit = (
-                        PENDING_REPLAY_ACTIVE_MAX_AGE_SECONDS
-                        if self._utterance_has_speech and not self._utterance_finalized
-                        else PENDING_REPLAY_MAX_AGE_SECONDS
-                    )
-                    if age > limit:
-                        logger.info("补推跳过：缓存音频已过期 %.1f 秒", age)
-                        self.pending_pcm.clear()
-                    else:
-                        logger.info(
-                            "补推识别通道缓存音频：%.1f 秒", len(self.pending_pcm) / 32000
-                        )
-                        session.push_pcm(bytes(self.pending_pcm))
-                        self.pending_pcm.clear()
-                self._asr_fail_rounds = 0
-                self._asr_notice_at = 0.0
-                self._asr_retry_at = 0.0
-                if index != _ASR_STATE["index"]:
-                    _ASR_STATE["index"] = index
-                    _ASR_STATE["logged"] = False
-                    if index:
-                        _ASR_STATE["since"] = time.monotonic()
-                        logger.warning("识别通道降级到备用「%s」", name)
-                    else:
-                        logger.info("主识别通道已恢复，切回「%s」", name)
-                if index and not _ASR_STATE["logged"]:
-                    _ASR_STATE["logged"] = True
-                    logger.warning("本次识别使用备用通道「%s」", name)
-                logger.info("星辰 ASR 会话已建立（%s · %s）", name, asr_stats_text())
-                self._asr_active_at = time.monotonic()
-                if self._deferred_finalize:
-                    # 建连期间用户已经说完，补做一次收尾，别把这一句丢掉
-                    self._deferred_finalize = False
-                    logger.info("识别通道已就绪，补做本句收尾")
-                    asyncio.create_task(self._finalize_utterance())
-                return
-        finally:
-            self._opening_asr = False
-        # 一整轮都失败：指数退避，别每 2 秒一窝蜂去撞上游（实测撞 222 次后
-        # 上游会持续拒绝，只能重启网关）。同时告诉用户一句，别让他对着空气说话。
-        self._asr_fail_rounds += 1
-        delay = min(2.0 * (2 ** (self._asr_fail_rounds - 1)), ASR_RETRY_MAX_DELAY)
-        self._asr_retry_at = time.monotonic() + delay
-        logger.error(
-            "星辰 ASR 连续 %d 轮建立失败，%.0f 秒后重试（%s）",
-            self._asr_fail_rounds,
-            delay,
-            asr_stats_text(),
-        )
-        if (
-            self._asr_fail_rounds >= ASR_NOTICE_ROUNDS
-            and self._asr_notice_due()
-            and self.listening
-            and not self.speaking
-        ):
-            logger.warning("识别服务连续不可用，向用户播报提示")
-            await self.tts_queue.put(
-                (self.turn_id, "识别服务暂时不可用，请稍等一下再说。")
-            )
+    async def _pause_asr_for_playback(self):
+        await self.listener.pause_for_playback()
 
     def _asr_notice_due(self) -> bool:
-        """识别不可用提示的限流：同一分钟内只播一次。"""
-        now = time.monotonic()
-        if now - self._asr_notice_at < ASR_NOTICE_COOLDOWN:
-            return False
-        self._asr_notice_at = now
-        return True
+        return self.listener.notice_due()
 
     async def _stop_listening(self):
-        self.listening = False
-        # 停止聆听：历史语音环不再有用途，留着只会被下一次重建误重推
-        self._replay_ring.clear()
-        if self.asr is not None:
-            session = self.asr
-            self.asr = None
-            asyncio.create_task(session.finish())
+        await self.listener.stop()
 
     async def _abort(self):
         """设备判定用户抢话（本地已停播），服务端要把这一轮彻底作废。
@@ -1425,11 +1150,7 @@ class DeviceSession:
            实测 aborted 之后订单 od0EnIbwdxeDy1 仍在正常等接单。
         真实终态只认订单事件里那些 cancelled/finished 之类的词。
         """
-        state = agent_last_state(self.flow_key)
-        if not state.get("order_id"):
-            return False
-        status = str(state.get("status") or "").lower()
-        return not (status and any(word in status for word in ORDER_TERMINAL_WORDS))
+        return agent_alive(self.flow_key, agent_last_state(self.flow_key))
 
     def _order_in_flight(self) -> bool:
         """是否处于“已下单、还没结束”的阶段。"""
@@ -1469,7 +1190,9 @@ class DeviceSession:
         await asyncio.sleep(0.2)
         if self._driver_seen or self._order_task is None:
             return
-        await self._push_text_only(self.turn_id, "正在等候司机接单，请稍候…")
+        await self._push_text_only(
+            self.turn_id, agent_notice(self.flow_key, "wait_screen", "正在等候司机接单，请稍候…")
+        )
         logger.info("已下单：上屏「正在等候司机接单」占位")
 
     async def _stop_order_watch(self):
@@ -1498,14 +1221,25 @@ class DeviceSession:
                 logger.info(
                     "订单已不在途（状态 %s），停止盯单", state.get("status") or "未知"
                 )
-                await self._announce("这一单已经结束了，我先不盯着了。", force=True)
+                await self._announce(
+                    agent_notice(
+                        self.flow_key,
+                        "order_ended",
+                        "这一单已经结束了，我先不盯着了。",
+                    ),
+                    force=True,
+                )
                 await asyncio.sleep(1.0)
                 await self._end_session(force=True)
                 return
             if time.monotonic() - self._order_started_at > ORDER_WATCH_MAX_SECONDS:
                 logger.info("订单在途已超过 %.0f 秒，停止盯单", ORDER_WATCH_MAX_SECONDS)
                 await self._announce(
-                    "订单还没结束，这单我先不盯着了，可以说查询订单继续查看。",
+                    agent_notice(
+                        self.flow_key,
+                        "watch_timeout",
+                        "订单还没结束，这单我先不盯着了，可以说查询订单继续查看。",
+                    ),
                     force=True,
                 )
                 await asyncio.sleep(1.0)
@@ -1524,7 +1258,11 @@ class DeviceSession:
                     # 就是瞎猜（实测司机已接单还问要不要继续等）。
                     logger.warning("司机信息订阅不可用，状态未知，跳过“还没接单”提醒")
                 else:
-                    await self._announce("司机还没接单，要继续等吗？")
+                    await self._announce(
+                        agent_notice(
+                            self.flow_key, "no_driver", "司机还没接单，要继续等吗？"
+                        )
+                    )
 
     async def _order_watch_loop(self):
         """SSE 订阅 + 断线重连 + 事件去重。"""
@@ -1563,7 +1301,7 @@ class DeviceSession:
 
     async def _on_order_event(self, event: dict) -> bool:
         """处理一条订单事件；返回 False 表示这单已终结，不用再订阅。"""
-        text = _speakable(event.get("answer") or "")
+        text = agent_event_text(self.flow_key, event)
         created = int(event.get("created_at") or 0)
         status = (event.get("status") or "").strip()
         if created:
@@ -1594,7 +1332,7 @@ class DeviceSession:
         self._order_event_at = time.monotonic()
         logger.info("司机信息：%s（状态 %s）", text, status or "-")
         await self._announce(text)
-        if any(word in text or word in status for word in ORDER_TERMINAL_WORDS):
+        if agent_event_terminal(self.flow_key, event):
             logger.info("订单已终结，停止盯单")
             await asyncio.sleep(1.0)
             await self._end_session(force=True)
@@ -1796,32 +1534,7 @@ class DeviceSession:
             )
 
     async def _on_asr_end(self, session=None):
-        """识别会话结束（正常收尾，或星辰以 4003 推理资源不足主动断开）。
-
-        必须把死掉的会话丢掉，否则 self.asr 永远非空，空闲巡检不会再重建，
-        设备就会一直停在“聆听中”却再也没有识别结果。
-        """
-        logger.info("星辰 ASR 本次识别结束")
-        if session is not None and self.asr is session:
-            self.asr = None
-            # 上游主动关的连接也要记账，否则统计里的"活跃"只增不减
-            asyncio.create_task(session.close())
-            if self.speaking or self._asr_paused:
-                # 播报期通道被星辰关掉是常态，播完由 _maybe_finish_playback 按需
-                # 重建；这里抢着建只会多一路，正是上游配额被吃光的原因
-                logger.info("播报期识别通道被关闭，播完再按需重建")
-                return
-            if self.listening and not self._finalizing:
-                # 星辰在 TTS 忙碌时会以 4003 掐断识别通道，等一秒再建就可能
-                # 把用户正在说的插话整句丢掉。这里立刻重建，断线期间的麦克风
-                # 音频会在 _on_audio 里缓存，新会话建成后补推。
-                logger.info("识别通道已失效，立即重建")
-                self._asr_retry_at = 0.0
-                if not self._opening_asr:
-                    self.asr_task = asyncio.create_task(self._open_asr())
-            else:
-                self._asr_retry_at = time.monotonic() + 1.0
-                logger.info("识别通道已失效，1 秒后自动重建")
+        await self.listener.on_end(session)
 
     # ---------------------------------------------------------- 声纹鉴权
     async def _voiceprint_gate(self, turn: int, text: str, pcm: bytes) -> bool:
@@ -2226,395 +1939,6 @@ class DeviceSession:
                 else:
                     await self._stop_order_watch()
 
-    async def _tts_loop(self):
-        """生产者：把待播文本合成成 Opus 帧放进 frame_queue。
-
-        与发送端解耦后才能“边播边合成下一段”：星辰合成速度在 0.94~1.17 倍
-        实时之间波动，同步合成+发送时只要某一刻慢于实时，播放就会断粮。
-        """
-        while True:
-            turn, text = await self.tts_queue.get()
-            try:
-                if not self.abort_event.is_set() and turn == self.turn_id:
-                    self._tts_busy = True
-                    await self._synthesize(text, turn)
-            except Exception:
-                logger.exception("TTS 播放失败")
-                # 一个字都没合成出来：别让设备停在播报态干等 SPEAK_START_TIMEOUT，
-                # 把开播计时清零，收尾逻辑最多再等 0.8 秒尾音就发 tts stop、恢复推流。
-                self._speak_started_at = 0.0
-            finally:
-                self._tts_busy = False
-                self.tts_queue.task_done()
-
-    async def _tts_stream(self, text: str, voice: str):
-        """给星辰合成加超时熔断：首包 5 秒、包间隔 5 秒，超时即放弃本段。
-
-        上游 1002 时请求会挂死而不是报错，不设超时的话网关会一直等，设备端
-        表现为“说完话后一直没声音、也不回到聆听”。超时后关掉连接，避免
-        残留音频污染下一句。
-        """
-
-        first_timeout = min(
-            TTS_FIRST_CHUNK_TIMEOUT_MAX,
-            TTS_FIRST_CHUNK_TIMEOUT + len(text) / TTS_FIRST_CHUNK_CHARS_PER_SECOND,
-        )
-        iterator = self.tts.synthesize(text, voice=voice).__aiter__()
-        first = True
-        while True:
-            timeout = first_timeout if first else TTS_CHUNK_TIMEOUT
-            try:
-                pcm = await asyncio.wait_for(iterator.__anext__(), timeout=timeout)
-            except StopAsyncIteration:
-                return
-            except asyncio.TimeoutError:
-                logger.warning(
-                    "TTS 熔断：%s超时 %.1fs，放弃本段播报「%s」",
-                    "首包" if first else "包间隔",
-                    timeout,
-                    text[:20],
-                )
-                await self.tts.close()
-                return
-            first = False
-            yield pcm
-
-    async def _synthesize(self, text: str, turn: int):
-        playback_id = self._playback_id
-        elapsed_from = asyncio.get_running_loop().time()
-        encoder = OpusStreamEncoder(Config.TELECOM_TTS_SAMPLE_RATE, DEVICE_FRAME_MS)
-        declick = _DeClicker(fade_samples=3 * Config.TELECOM_TTS_SAMPLE_RATE // 1000)
-        squeeze = _SilenceSqueeze(Config.TELECOM_TTS_SAMPLE_RATE)
-        pcm_bytes = 0
-        interrupted = False
-
-        def stale() -> bool:
-            return (
-                self.abort_event.is_set()
-                or playback_id != self._playback_id
-                or turn != self.turn_id
-            )
-
-        logger.info("开始播报：%s", text)
-        # 候选点位只念前两个，第三个仍可报序号选
-        text = _trim_candidates(text)
-        # 这轮是不是在让用户挑候选位置：下一句"第一个"要能直接映射成序号
-        candidates = _extract_candidates(text)
-        if candidates:
-            self._choice_candidates = candidates
-            self._awaiting_choice = True
-        elif any(word in text for word in CHOICE_PROMPT_WORDS):
-            self._awaiting_choice = True
-        # 音色跟着用户方言走；同一句话换了音色就不能复用上一版音频
-        voice = dialect_voice(self._dialect)
-        cache_key = (text, voice)
-        # 记下这一轮到底说了什么：4G 断线时如果正播到一半，重连后要补播
-        self._reply_texts.append(text)
-        self._remember_prompt(text)
-        # 文字立刻下发：屏幕上的即时反馈越早越好。用户看到文字就知道设备在等什么、
-        # 可以继续说，不会干等；音频随后按合成进度推。
-        await self.frame_queue.put(("text", text, turn, playback_id))
-        # 预合成缓存：同一句固定话术（"请告诉我你的出发位置"）第二次出现时，
-        # 直接推上次的 opus 帧——省掉一次合成等待。
-        cached = (
-            _SPEECH_CACHE.get(cache_key) if len(text) <= SPEECH_CACHE_MAX_CHARS else None
-        )
-        if cached:
-            for frame in cached:
-                if stale():
-                    return
-                await self.frame_queue.put(("audio", frame, turn, playback_id))
-            seconds = len(cached) * DEVICE_FRAME_MS / 1000.0
-            logger.info("复用预合成语音：%d 帧 / %.2fs「%s」", len(cached), seconds, text)
-            await self.frame_queue.put(
-                ("end", (len(text), seconds, 0.0, 0, 0.0, 0.0, 0.0), turn, playback_id)
-            )
-            return
-        # 段首段尾各留一小截不立即编码：开头等找到第一个有声样本再起，
-        # 结尾等这一句真正结束再淡出。星辰每段自带上百毫秒静音，两段直接
-        # 拼接会出现约 0.4 秒的停顿（听感就是播报中间卡一下）。
-        fade = Config.TELECOM_TTS_SAMPLE_RATE * FADE_MS // 1000
-        rate = Config.TELECOM_TTS_SAMPLE_RATE
-        tail = bytearray()
-        lead = bytearray()
-        retain = max(fade * 4, rate * 600 // 1000 * 2)
-        faded_in = False
-        # 文字已经在上面下发过了，这里只负责收集本段帧（用于预合成缓存）
-        text_sent = True
-        produced: list[bytes] = []
-        scan = _SilenceScan(rate)
-        chunk_prev = 0.0
-        chunk_max_gap = 0.0
-        async for pcm in self._tts_stream(text, voice):
-            now_chunk = asyncio.get_running_loop().time()
-            if chunk_prev:
-                gap = now_chunk - chunk_prev
-                if gap > chunk_max_gap:
-                    chunk_max_gap = gap
-                if gap >= TTS_CHUNK_GAP_WARN:
-                    logger.info(
-                        "合成间隙 %.2fs（本段已收 %.1fs 音频）「%s」",
-                        gap,
-                        pcm_bytes / 2 / rate,
-                        text[:20],
-                    )
-            chunk_prev = now_chunk
-            if stale():
-                interrupted = True
-                break
-            if not faded_in:
-                lead.extend(pcm)
-                cut = _first_loud(bytes(lead), rate)
-                if cut is None:
-                    continue
-                # _first_loud 返回的是样本下标，切片要换算回字节
-                pcm = _fade_edges(bytes(lead[cut * 2 :]), fade, fade_in=True)
-                lead.clear()
-                faded_in = True
-            pcm_bytes += len(pcm)
-            tail.extend(pcm)
-            # 尾部要多留 600ms 才剪得掉星辰自带的段末静音（否则数据早就送进
-            # 编码器了，等发现是静音已经播出去了，两段之间就是那 0.4 秒停顿）
-            if len(tail) > retain:
-                cut = (len(tail) - retain) // 2 * 2
-                block = bytes(tail[:cut])
-                del tail[:cut]
-                block = squeeze.process(block)
-                scan.feed(block)
-                for frame in encoder.feed(declick.process(block)):
-                    if stale():
-                        interrupted = True
-                        break
-                    if not text_sent:
-                        await self.frame_queue.put(("text", text, turn, playback_id))
-                        text_sent = True
-                    produced.append(frame)
-                    await self.frame_queue.put(("audio", frame, turn, playback_id))
-            if interrupted:
-                break
-        if interrupted:
-            # 合成流被迫中断，这条连接里还留着没读完的音频。不关掉的话，
-            # 下一次合成会先读到上一句的残留，出现"17 字播 14 秒"这种错位。
-            logger.info("播报被打断，关闭当前 TTS 连接以丢弃残留音频")
-            await self.tts.close()
-            return
-        data = bytes(tail)
-        end = _last_loud(data, rate)
-        if end is not None:
-            data = data[: end * 2]
-        rest = _fade_edges(data, fade, fade_in=False)
-        rest = squeeze.process(rest) + squeeze.flush()
-        scan.feed(rest)
-        for frame in encoder.feed(declick.process(rest)) + encoder.feed(declick.flush()) + encoder.flush():
-            if stale():
-                logger.info(
-                    "播报收尾时已作废（第 %s 轮 → 当前第 %s 轮），丢弃尾部：%s",
-                    turn,
-                    self.turn_id,
-                    text[:20],
-                )
-                return
-            if not text_sent:
-                await self.frame_queue.put(("text", text, turn, playback_id))
-                text_sent = True
-            produced.append(frame)
-            await self.frame_queue.put(("audio", frame, turn, playback_id))
-        audio_seconds = pcm_bytes / 2 / Config.TELECOM_TTS_SAMPLE_RATE
-        cost = asyncio.get_running_loop().time() - elapsed_from
-        gap_count, gap_total, gap_max = scan.result()
-        # 短话术存下来，下次同一句直接复用（长句不缓存，避免占内存又不常复用）
-        if (
-            produced
-            and text_sent
-            and len(text) <= SPEECH_CACHE_MAX_CHARS
-            and len(_SPEECH_CACHE) < SPEECH_CACHE_MAX_ENTRIES
-        ):
-            _SPEECH_CACHE[cache_key] = produced
-        await self.frame_queue.put(
-            (
-                "end",
-                (
-                    len(text),
-                    audio_seconds,
-                    cost,
-                    gap_count,
-                    gap_total,
-                    gap_max,
-                    chunk_max_gap,
-                ),
-                turn,
-                playback_id,
-            )
-        )
-
-    async def _send_loop(self):
-        """消费者：按帧速把 frame_queue 里的音频匀速推给设备。"""
-        while True:
-            try:
-                item = await asyncio.wait_for(self.frame_queue.get(), timeout=0.3)
-            except asyncio.TimeoutError:
-                if await self._maybe_finish_playback():
-                    continue
-                continue
-            kind, payload, turn, playback_id = item
-            try:
-                if turn != self.turn_id or playback_id != self._playback_id:
-                    if kind == "audio":
-                        self._frames_dropped += 1
-                    elif kind == "text":
-                        logger.info(
-                            "播报已作废（第 %s 轮 → 当前第 %s 轮），丢弃「%s」",
-                            turn,
-                            self.turn_id,
-                            str(payload)[:20],
-                        )
-                    continue
-                if kind == "text":
-                    # 新的一段：发送侧的停顿取证从零开始
-                    self._send_stalls = 0
-                    self._send_stall_total = 0.0
-                    self._last_audio_sent_at = 0.0
-                    self._text_sent_at = time.monotonic()
-                    if not self.speaking:
-                        self.speaking = True
-                        self._speak_started_at = time.monotonic()
-                        await self._pause_asr_for_playback()
-                        await self.send_json(
-                            xp.tts_message("start", self.session_id)
-                        )
-                    await self.send_json(
-                        xp.tts_message("sentence_start", self.session_id, payload)
-                    )
-                elif kind == "audio":
-                    if not self._playback_started:
-                        await self._wait_prebuffer()
-                        if turn != self.turn_id or playback_id != self._playback_id:
-                            continue
-                        self._playback_started = True
-                        logger.info(
-                            "首帧音频待发：距文字下发 %.2fs",
-                            time.monotonic() - self._text_sent_at,
-                        )
-                    await self._send_opus(payload)
-                elif kind == "end":
-                    (
-                        chars,
-                        audio_seconds,
-                        cost,
-                        gap_count,
-                        gap_total,
-                        gap_max,
-                        chunk_max_gap,
-                    ) = payload
-                    # 音频全部下发完，设备还落后约 (1-节流系数) 的那一截没播
-                    self._device_lag = audio_seconds * (1.0 - AUDIO_PACE_FACTOR)
-                    self._last_audio_end_at = time.monotonic()
-                    logger.info(
-                        "TTS 片段 %d 字 / 音频 %.2fs / 合成耗时 %.2fs / %s / 已发 %d 帧 / 丢弃 %d 帧 / 播报期间收到麦克风 %d 帧 / 播报期峰值 RMS %.0f / 段内静音 %d 处共 %.2fs（最长 %.2fs） / 合成最大间隙 %.2fs / 下发停顿 %d 次共 %.2fs",
-                        chars,
-                        audio_seconds,
-                        cost,
-                        "合成慢于实时" if cost > audio_seconds else "合成快于实时",
-                        self._frames_sent,
-                        self._frames_dropped,
-                        self._speaking_frames,
-                        self._speak_peak_rms,
-                        gap_count,
-                        gap_total,
-                        gap_max,
-                        chunk_max_gap,
-                        self._send_stalls,
-                        self._send_stall_total,
-                    )
-                    self._frames_sent = 0
-                    self._frames_dropped = 0
-                    self._speaking_frames = 0
-                    self._speak_peak_rms = 0.0
-                    self._send_stalls = 0
-                    self._send_stall_total = 0.0
-                    self._last_audio_sent_at = 0.0
-            except Exception:
-                logger.exception("音频发送失败")
-            finally:
-                self.frame_queue.task_done()
-
-    async def _wait_prebuffer(self):
-        """开播前等合成端先攒够一小段音频。
-
-        星辰合成速度比实时慢约 5%，边合成边播时缓冲只会越来越薄，播到长句
-        后半段就断一下。先攒 0.9 秒再开，等于给这一段播报预留了等量的余量。
-        短句合成完（_tts_busy 落回 False）就立刻开播，不额外拖慢首字。
-        """
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + PREBUFFER_MAX_WAIT
-        while self.frame_queue.qsize() < PREBUFFER_FRAMES:
-            if not self._tts_busy or self.abort_event.is_set():
-                return
-            if loop.time() >= deadline:
-                return
-            await asyncio.sleep(0.02)
-
-    async def _maybe_finish_playback(self) -> bool:
-        """队列空了就检查这一轮是否播完，播完则收尾。返回是否做了收尾动作。"""
-        if not self.speaking or self._tts_busy or self.pending_replies != 0:
-            return False
-        if not self._playback_started:
-            # 刚进入播报、第一帧音频还没发出去：星辰首包要 1 秒以上，这段空窗
-            # 不能当成播完。否则 tts stop 会让设备退回聆听态，随后到达的整段
-            # 音频被设备当作“非播报态”全部丢弃。
-            if time.monotonic() - self._speak_started_at < SPEAK_START_TIMEOUT:
-                return False
-        if not self.frame_queue.empty() or not self.tts_queue.empty():
-            return False
-        # 设备端还有尾部缓冲没播完，立刻发 stop 会把最后几个字截断
-        await asyncio.sleep(0.8)
-        if (
-            not self.frame_queue.empty()
-            or not self.tts_queue.empty()
-            or self._tts_busy
-        ):
-            return True
-        self.speaking = False
-        self._playback_started = False
-        # 播报结束，恢复推流；通道还活着就不重建
-        self._asr_paused = False
-        logger.info(
-            "播报结束，恢复推流（本段上行 %d 帧，通道%s）",
-            self._speaking_frames,
-            "可用" if (self.asr is not None and not self.asr.is_closed()) else "需重建",
-        )
-        self._vad_ignore_until = (
-            time.monotonic() + VAD_ECHO_GUARD_SECONDS + VAD_POST_PLAYBACK_GUARD_SECONDS
-        )
-        await self.send_json(xp.tts_message("stop", self.session_id))
-        self.last_activity = time.monotonic()
-        # 播报期间星辰的识别通道常被 TTS 抢占（4003）。只在通道确实已经不可用时
-        # 才重建：无条件重建会让每轮播报都去抢一个新连接，撞上星辰握手超时，
-        # 反而在用户开口时没有可用通道（实测 6 秒握手超时，整句丢失）。
-        if self.listening and (self.asr is None or self.asr.is_closed()):
-            stale = self.asr
-            self.asr = None
-            if stale is not None:
-                asyncio.create_task(stale.close())
-            self.asr_task = asyncio.create_task(self._open_asr())
-        if self.conversation_done and not self.abort_event.is_set():
-            # 这一单已经结束：再多等 1 秒让尾部播完，然后回待机
-            self.conversation_done = False
-            await asyncio.sleep(1.0)
-            logger.info("本单流程结束，让设备回待机（保留连接）")
-            await self._end_session()
-        return True
-
-    async def _keepalive(self):
-        """定时给设备发一条空指令，刷新它的 120 秒通道超时，避免待机久了被判超时。
-        """
-        while True:
-            await asyncio.sleep(50)
-            try:
-                await self.send_json(xp.system_message("ping"))
-            except Exception:
-                return
-
     async def _idle_watchdog(self):
         """一轮对话彻底结束后（不在播报、无待回复、队列空）静默一段时间就收尾。
 
@@ -2652,57 +1976,7 @@ class DeviceSession:
                         now - self._last_audio_at,
                     )
                     self.listening = False
-            # 聆听期间必须有识别通道：被星辰拒绝后在这里持续补建。
-            # 播报期间不补建：设备不上行，建了也只会闲置到被星辰关掉。
-            if (
-                self.listening
-                and not self.speaking
-                and (self.asr is None or self.asr.is_closed())
-                and not self._finalizing
-                and not self._opening_asr
-                and time.monotonic() >= self._asr_retry_at
-            ):
-                if self.asr is not None:
-                    # 看着还在、其实已经关了（播报期被 TTS 抢占）：换一条新的
-                    stale = self.asr
-                    self.asr = None
-                    asyncio.create_task(stale.close())
-                self.asr_task = asyncio.create_task(self._open_asr())
-            # 通道看着还在、实际已经僵死（4G 空闲久了服务端悄悄断开，我们收不到
-            # close 帧）：用户已经在说话、音频也在推，通道却长时间没有任何回应，
-            # 就当它死了重建一次，别让整句被吞掉。
-            # 必须限流：星辰对长句的识别本身就可能要好几秒才吐结果，无节制重建
-            # 会把正在识别的会话反复砍断（实测每 16 秒砍一次，越砍越没结果）。
-            if (
-                self.listening
-                and not self.speaking
-                and self.asr is not None
-                and (self._vad_speaking or self._utterance_has_speech)
-                and time.monotonic() - self._asr_active_at > ASR_IDLE_REBUILD_SECONDS
-                and time.monotonic() >= self._asr_rebuild_at
-            ):
-                logger.warning(
-                    "识别通道 %.0f 秒无任何回应（用户在说话），重建",
-                    time.monotonic() - self._asr_active_at,
-                )
-                stale = self.asr
-                self.asr = None
-                asyncio.create_task(stale.close())
-                self._asr_active_at = time.monotonic()
-                # 12 秒内不再自愈，避免把新通道也砍掉
-                self._asr_rebuild_at = time.monotonic() + 12.0
-                self.asr_task = asyncio.create_task(
-                    self._open_asr(replay_recent=True)
-                )
-                # 连着两次重建还是一个字的都没吐出来：上游确实病了，
-                # 别让用户继续对着空气说话（原来只在整轮 6 次全失败时才提示，
-                # 而实测多数是"第 2~4 次就建连成功"，永远等不到那句提示）。
-                self._asr_rebuild_count += 1
-                if self._asr_rebuild_count >= 2 and self._asr_notice_due():
-                    logger.warning("识别通道连续 %d 次重建无结果，提示用户", self._asr_rebuild_count)
-                    await self.tts_queue.put(
-                        (self.turn_id, "识别服务暂时不可用，请稍等一下再说。")
-                    )
+            await self.listener.maintain()
             if self.ended:
                 continue
             if (
@@ -2770,68 +2044,10 @@ class DeviceSession:
             logger.exception("下发 end_session 失败")
         self.last_activity = time.monotonic()
 
-    async def _send_opus(self, frame: bytes):
-        # 按帧时长匀速推送。固件侧解码队列是 240 帧（14.4 秒，
-        # main/audio/audio_service.h 的 MAX_DECODE_PACKETS_IN_QUEUE），
-        # 下行音频走 wait=true 入队，所以不会因队列满丢帧；真正的风险是
-        # 队列被我们喂空——空了设备就没数据可播，听感就是"卡一下"。
-        # 因此比实时略快一点（0.99 倍）持续累积缓冲。
-        loop = asyncio.get_running_loop()
-        now = loop.time()
-        if self._next_audio_at < now - 0.5:
-            self._next_audio_at = now
-        delay = self._next_audio_at - now
-        if delay > 0:
-            await asyncio.sleep(delay)
-        if self.send_failed:
-            return
-        # 取证：相邻两帧的下发间隔（正常 60ms）。超过 SEND_STALL_WARN 说明
-        # 发送端被饿住了（队列没货），设备那边必然出现断音。
-        sent_at = time.monotonic()
-        if self._last_audio_sent_at:
-            stall = sent_at - self._last_audio_sent_at
-            if 0 < stall < 5.0 and stall > SEND_STALL_WARN:
-                self._send_stalls += 1
-                self._send_stall_total += stall
-                logger.info(
-                    "下发停顿 %.2fs（本段已发 %d 帧 / %.1fs 音频）",
-                    stall,
-                    self._frames_sent,
-                    self._frames_sent * DEVICE_FRAME_MS / 1000.0,
-                )
-        self._last_audio_sent_at = sent_at
-        async with self.send_lock:
-            try:
-                await self.ws.send_bytes(
-                    xp.pack_audio(frame, self.version, self.timestamp)
-                )
-            except Exception:
-                self.send_failed = True
-                logger.warning("下行音频发送失败，后续帧全部丢弃")
-                return
-        self._frames_sent += 1
-        # 每 25 帧（1.5 秒音频）报一次真实播出进度：测试脚本据此判断
-        # "设备已经播到第几秒"，比"合成开始"那行日志准得多
-        if self._frames_sent % 25 == 0:
-            logger.info(
-                "播报进度：本段已播 %.1f 秒（%d 帧）",
-                self._frames_sent * DEVICE_FRAME_MS / 1000.0,
-                self._frames_sent,
-            )
-        self.timestamp += DEVICE_FRAME_MS
-        self._next_audio_at = (
-            max(self._next_audio_at, now) + DEVICE_FRAME_MS * AUDIO_PACE_FACTOR / 1000.0
-        )
-
     async def send_json(self, payload: str):
-        if self.send_failed:
-            return
-        async with self.send_lock:
-            try:
-                await self.ws.send_text(payload)
-            except Exception:
-                # 设备已经断开，后续指令一律丢弃，避免刷屏异常栈
-                self.send_failed = True
+        """协议指令下发统一走语音通道层，调用点保持原样。"""
+
+        await self.out.send_json(payload)
 
     async def close(self):
         logger.info("设备断开: device=%s", self.device_id)
@@ -2857,18 +2073,11 @@ class DeviceSession:
             )
         else:
             agent_reset(self.flow_key)
-        if self.keepalive_task is not None:
-            self.keepalive_task.cancel()
-            await asyncio.gather(self.keepalive_task, return_exceptions=True)
+        await self.out.stop()
         if self.idle_task is not None:
             self.idle_task.cancel()
             await asyncio.gather(self.idle_task, return_exceptions=True)
-        if self.tts_worker is not None:
-            self.tts_worker.cancel()
-            await asyncio.gather(self.tts_worker, return_exceptions=True)
-        if self.send_worker is not None:
-            self.send_worker.cancel()
-            await asyncio.gather(self.send_worker, return_exceptions=True)
+        await self.speaker.stop()
         if self.asr is not None:
             await self.asr.close()
             self.asr = None

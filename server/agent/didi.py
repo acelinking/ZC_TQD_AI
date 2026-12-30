@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-import geo
+from capabilities import geo
 from config import Config
 
 logger = logging.getLogger(__name__)

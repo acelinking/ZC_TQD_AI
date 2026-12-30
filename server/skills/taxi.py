@@ -1,8 +1,25 @@
 """打车技能：包一层滴滴智能体客户端，把它的状态翻成统一契约。"""
 
 from agent import didi
+from gateway.rules import announce_key as _announce_key
+from gateway.text import speakable as _speakable
 
 from .base import NotUnderstood, SkillContext, SkillState, WatchSpec
+
+# 订单事件里这些状态代表这一单已经结束，播完最后一句就收尾。
+# 注意不要加 aborted：那是"这轮对话流程被中止"的流程状态，不是订单终态，
+# 实测 aborted 之后订单仍在正常等待接单。
+_ORDER_TERMINAL_WORDS = (
+    "已完成", "已取消", "已支付", "已到达", "行程结束", "订单完成", "closed", "finished",
+    "cancelled",
+)
+# 长任务各阶段的固定话术：主控只报"现在该说哪一句"，不关心具体措辞
+_NOTICES = {
+    "wait_screen": "正在等候司机接单，请稍候…",
+    "order_ended": "这一单已经结束了，我先不盯着了。",
+    "watch_timeout": "订单还没结束，这单我先不盯着了，可以说查询订单继续查看。",
+    "no_driver": "司机还没接单，要继续等吗？",
+}
 
 
 class TaxiSkill:
@@ -62,3 +79,22 @@ class TaxiSkill:
         """订单事件流（SSE），订单在途时由网关订阅。"""
 
         return didi.subscribe_events(conversation_id, device_id, since)
+
+    # ------------------------------------------------------ 长任务话术契约
+    def alive(self, state: dict) -> bool:
+        """订单是否还在途：有单号，且状态不是订单终态。"""
+        if not state.get("order_id"):
+            return False
+        status = str(state.get("status") or "").lower()
+        return not (status and any(word in status for word in _ORDER_TERMINAL_WORDS))
+
+    def event_text(self, event: dict) -> str:
+        return _speakable(str(event.get("answer") or ""))
+
+    def event_terminal(self, event: dict) -> bool:
+        text = str(event.get("answer") or "")
+        status = str(event.get("status") or "")
+        return any(word in text or word in status for word in _ORDER_TERMINAL_WORDS)
+
+    def notice(self, kind: str) -> str:
+        return _NOTICES.get(kind, "")

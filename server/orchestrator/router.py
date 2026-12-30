@@ -14,7 +14,7 @@ import logging
 import re
 from dataclasses import dataclass
 
-from agent import llm
+from capabilities import llm
 from config import Config
 from skills import all_skills
 

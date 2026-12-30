@@ -3,9 +3,13 @@
 from . import arbiter as arbitrate
 from .session import (
     NotUnderstood,
+    alive,
     awaiting_input,
     conversation_id_of,
+    event_terminal,
+    event_text,
     last_state,
+    notice,
     reply,
     reset,
     speculate,
@@ -14,10 +18,14 @@ from .session import (
 
 __all__ = [
     "NotUnderstood",
+    "alive",
     "arbitrate",
     "awaiting_input",
     "conversation_id_of",
+    "event_terminal",
+    "event_text",
     "last_state",
+    "notice",
     "reply",
     "reset",
     "speculate",

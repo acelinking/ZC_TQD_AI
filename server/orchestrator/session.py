@@ -123,3 +123,41 @@ def reset(session_id: str):
         skill.reset(ctx)
     _active.pop(session_id, None)
     context.reset(session_id)
+
+
+# ---------------------------------------------------------------- 长任务话术
+# 主控不认识业务：事件怎么念、什么算结束、固定提示说什么，都由技能决定；
+# 技能没实现这些可选能力时用通用兜底，主控照样能跑。
+def _owner(session_id: str):
+    name = _active.get(session_id, "")
+    return get_skill(name) if name else None
+
+
+def event_text(session_id: str, event: dict) -> str:
+    skill = _owner(session_id)
+    if skill is not None and supports(skill, "event_text"):
+        return skill.event_text(event) or ""
+    return str(event.get("text") or event.get("answer") or "").strip()
+
+
+def event_terminal(session_id: str, event: dict) -> bool:
+    skill = _owner(session_id)
+    if skill is not None and supports(skill, "event_terminal"):
+        return bool(skill.event_terminal(event))
+    return False
+
+
+def alive(session_id: str, state: dict) -> bool:
+    skill = _owner(session_id)
+    if skill is not None and supports(skill, "alive"):
+        return bool(skill.alive(state))
+    return bool(state.get("order_id"))
+
+
+def notice(session_id: str, kind: str, default: str = "") -> str:
+    skill = _owner(session_id)
+    if skill is not None and supports(skill, "notice"):
+        text = skill.notice(kind)
+        if text:
+            return text
+    return default

@@ -71,7 +71,9 @@ class Skill(Protocol):
 
     契约分两层：
     - 必选：reply / state / reset
-    - 可选能力：speculate（终稿前预解析）、conversation_id、events（长任务事件流）。
+    - 可选能力：speculate（终稿前预解析）、conversation_id、events（长任务事件流）、
+      event_text / event_terminal（长任务事件怎么播、怎么算结束）、
+      alive（当前状态是否还有在途任务）、notice（长任务过程中的固定话术）。
       编排层用 supports() 探测，没有就跳过，不会因为缺能力报错。
 
     技能跑在独立进程里时，这套契约对应一组 HTTP 端点，实现方照这个形状返回即可：

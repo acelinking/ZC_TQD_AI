@@ -11,7 +11,7 @@ import json
 import logging
 import re
 
-from agent import llm
+from capabilities import llm
 from telecom.dialect import DIALECT_VOICES
 from telecom.dialect import detect as detect_rules
 

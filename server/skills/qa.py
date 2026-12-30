@@ -1,6 +1,6 @@
 """知识问答技能：包一层在线对话模型，一问一答，没有跨轮流程。"""
 
-from agent import llm
+from capabilities import llm
 
 from .base import SkillContext
 

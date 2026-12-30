@@ -16,7 +16,7 @@ import httpx
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from agent import llm  # noqa: E402
+from capabilities import llm  # noqa: E402
 from config import Config  # noqa: E402
 
 

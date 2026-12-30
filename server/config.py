@@ -161,6 +161,22 @@ class Config:
     AGENT_DRY_RUN = _bool("AGENT_DRY_RUN", True)
     AGENT_YES = _bool("AGENT_YES", False)
 
+    # ---------- 增值服务：天气 / 音乐 / 跑腿 / 快递 ----------
+    # 一律"配了才用"：留空时技能不发请求，只播一句"还没配置"
+    # 和风天气：控制台 → 项目管理 → KEY
+    QWEATHER_KEY = os.getenv("QWEATHER_KEY", "")
+    # 接口域名，留空用官方 https://devapi.qweather.com
+    QWEATHER_API_BASE = os.getenv("QWEATHER_API_BASE", "")
+    # 音乐搜索：GET {base}/search?keywords=&limit=，只播歌名与歌手，不播放
+    MUSIC_API_BASE = os.getenv("MUSIC_API_BASE", "")
+    MUSIC_API_KEY = os.getenv("MUSIC_API_KEY", "")
+    # UU 跑腿开放平台：下单接口 POST {url}/orders
+    UU_OPEN_API_URL = os.getenv("UU_OPEN_API_URL", "")
+    UU_OPEN_API_KEY = os.getenv("UU_OPEN_API_KEY", "")
+    # 顺丰快递物流查询：GET {url}/query?waybill=
+    SF_EXPRESS_API_URL = os.getenv("SF_EXPRESS_API_URL", "")
+    SF_EXPRESS_KEY = os.getenv("SF_EXPRESS_KEY", "")
+
     # 智能体后端：llm 表示在线对话模型，http 表示自定义 HTTP 接口
     AGENT_MODE = os.getenv("AGENT_MODE", "llm")
 
