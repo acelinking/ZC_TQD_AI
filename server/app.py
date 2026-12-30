@@ -1,10 +1,10 @@
-import array
 import asyncio
 import json
 import logging
 import logging.handlers
 import os
 import re
+import random
 import time
 import uuid
 
@@ -16,6 +16,8 @@ import xiaozhi_protocol as xp
 import geo
 # 技能与具体智能体由编排层决定，网关这边只认这几个入口
 from orchestrator import NotUnderstood as AgentNotUnderstood
+# 业务错误（预估过期、参数不对等）和"没听懂"不是一回事：前者要把原因播给用户
+from agent.didi import AgentError as AgentBusinessError
 from orchestrator import awaiting_input as agent_awaiting_input
 from orchestrator import conversation_id_of as agent_conversation_id
 from orchestrator import last_state as agent_last_state
@@ -27,18 +29,66 @@ from orchestrator import subscribe_events as agent_subscribe_events
 from audio.opus_codec import DEVICE_FRAME_MS, OpusDecoder, OpusStreamEncoder
 from voiceprint import DENY_REPLY, SpeakerEmbedder, VoiceprintStore
 from config import Config
+
+# 语音通道层的纯函数拆到 gateway/：app.py 只留传输、状态机与队列节奏。
+# 这里沿用原来的下划线名字，调用点不用改。
+from gateway.dsp import (
+    FADE_MS,
+    VAD_RMS_THRESHOLD,
+    DeClicker as _DeClicker,
+    SilenceScan as _SilenceScan,
+    SilenceSqueeze as _SilenceSqueeze,
+    fade_edges as _fade_edges,
+    first_loud as _first_loud,
+    last_loud as _last_loud,
+    speech_seconds as _speech_seconds,
+)
+from gateway.rules import (
+    CHOICE_PROMPT_WORDS,
+    EXIT_WORDS,
+    LIST_CHOICE as _LIST_CHOICE,
+    ORIGIN_CHOICE as _ORIGIN_CHOICE,
+    WAIT_REFUSE_WORDS as _WAIT_REFUSE_WORDS,
+    WAIT_REPLY as _WAIT_REPLY,
+    announce_key as _announce_key,
+    extract_candidates as _extract_candidates,
+    has_building_number as _has_building_number,
+    is_affirmative as _is_affirmative,
+    looks_like_cancel as _looks_like_cancel,
+    looks_like_command as _looks_like_command,
+    looks_like_full_trip as _looks_like_full_trip,
+    looks_like_incomplete_place as _looks_like_incomplete_place,
+    looks_like_new_trip as _looks_like_new_trip,
+    looks_like_order_query as _looks_like_order_query,
+    looks_like_short_command as _looks_like_short_command,
+    looks_like_specific_place as _looks_like_specific_place,
+    looks_like_urgent_command as _looks_like_urgent_command,
+    looks_like_wake as _looks_like_wake,
+    needs_continuation as _needs_continuation,
+    option_index as _option_index,
+    pick_candidate as _pick_candidate,
+    pick_closest_candidate as _pick_closest_candidate,
+    trim_candidates as _trim_candidates,
+)
+from gateway.text import (
+    char_overlap as _char_overlap,
+    same_utterance as _same_utterance,
+    speakable as _speakable,
+    split_question as _split_question,
+    take_sentences,
+)
 from telecom.asr import TelecomAsrSession
 from telecom.asr import stats_text as asr_stats_text
 from telecom.dialect import voice_of as dialect_voice
 from telecom.mock import MockAsrSession, MockTtsClient
 
+from telecom.asr_stream import StreamAsrSession
+
 # 语音实现二选一：stream = 星辰 Xing-Audio4.0 方言版（能用方言说话/识别），
 # telecom = 原来的星辰接口。两者接口一致，业务代码不用区分。
 if Config.VOICE_PROVIDER == "stream":
-    from telecom.asr_stream import StreamAsrSession as AsrSession
     from telecom.tts_stream import shared_client as tts_shared_client
 else:
-    from telecom.asr import TelecomAsrSession as AsrSession
     from telecom.tts import shared_client as tts_shared_client
 
 logging.basicConfig(
@@ -65,365 +115,29 @@ logger = logging.getLogger("server")
 
 app = FastAPI(title="xiaozhi-telecom-gateway")
 
-# 方言 ASR 上游（xingAsrStreaming/llm-asr）不可用时会一连上就以 1002 断开，
-# 同 key 的普通话 ASR 仍正常。这里做兜底：先用普通话把话说通，隔一段时间
-# 再试着切回方言，方言恢复了就自动回去。
-_FALLBACK_ASR_CLASS = TelecomAsrSession if Config.VOICE_PROVIDER == "stream" else None
-_ASR_FALLBACK = {"active": False, "probe_at": 0.0, "notice_shown": False}
+# 识别通道池（Config.ASR_CHANNELS）：主通道建不起来就依次换备用通道。
+# 备用通道生效后记下下标，过 ASR_FALLBACK_PROBE_SECONDS 再试回主通道，
+# 主通道恢复了就自动切回去。
+_ASR_STATE = {"index": 0, "since": 0.0, "logged": False}
 ASR_FALLBACK_PROBE_SECONDS = 180.0
-
-SENTENCE_ENDS = "。！？!?；;\n"
-STREAM_FLUSH_CHARS = 80
-# 这些词是对语音助手本身说的，不必转给叫车智能体。
-# 英文按 ASR 常见结果收录（说 exit 常被识别成 Excite）。
-EXIT_WORDS = {
-    "退出", "再见", "拜拜", "不聊了", "关闭",
-    "exit", "excite", "quit", "bye", "byebye", "goodbye",
-}
-# 唤醒词本身只是“叫我起来”，不该被当成叫车需求送去智能体（否则会播报“没听清”）
-WAKE_WORDS = {
-    "小美同学", "小美", "你好小智", "小智", "你好小美",
-}
-# 播报中识别到这些词，说明用户确实在下指令（选车型/确认/取消），
-# 即使麦克风能量偏低（离得远、音量小）也应当立刻打断。
-# 回声被误识别出来的碎片（"熠熠清""中心到州站"）不含这些词，不会误触发。
-BARGE_IN_KEYWORDS = (
-    "选", "确认", "发单", "取消", "订单", "车型", "特价", "快车", "专车", "轻享", "不要", "不用",
-    # 订单在途阶段用户常说的几句：都要能在播司机信息时打断
-    "司机", "还有多久", "到哪", "退单", "不用了",
-)
+# 一整池通道（含退避重试）最多花这么久，超了就等下一轮，别让用户对着空气说话
+ASR_POOL_BUDGET_SECONDS = 4.0
 
 
-def _looks_like_command(text: str) -> bool:
-    return any(word in text for word in BARGE_IN_KEYWORDS)
+def _channel_name(channel: dict, index: int) -> str:
+    return str(channel.get("name") or f"通道{index + 1}")
 
 
-def _looks_like_wake(text: str) -> bool:
-    """是否只是唤醒词（含一字之差的误识别）。
-
-    ASR 把“小美同学”识别成“小北同学”这类结果时，精确匹配会漏过去，
-    这条残句送进智能体只会换来 400 和一句“抱歉，我没听清”。
-    """
-    if text in WAKE_WORDS:
-        return True
-    return len(text) <= 6 and text.startswith("小") and "同学" in text
-
-
-# “取消”“确认”“选惊喜特价”这类短指令后面不会再有半句，等合并窗口和“等静音”纯属白等：
-# 实测取消订单那句从开口到出文本 12.9 秒，其中最多 4 秒耗在这两段等待上。
-SHORT_COMMAND_CHARS = 12
-
-
-def _looks_like_short_command(text: str) -> bool:
-    core = text.strip().strip("。！？!?，,、 ")
-    return len(core) <= SHORT_COMMAND_CHARS and _looks_like_command(core)
-
-
-# 句尾停在这些字上，几乎可以肯定后面还有半句被 ASR 切掉了
-_CONTINUATION_TAILS = (
-    "的", "地", "得", "在", "从", "到", "去", "和", "与", "或", "是",
-    "把", "被", "给", "对", "向", "就", "也", "都", "还", "又",
-    "然后", "因为", "所以", "如果", "那", "这",
-)
-
-
-def _needs_continuation(text: str) -> bool:
-    """终稿是不是半句话：句尾虚词或逗号，后面大概率还有内容。"""
-
-    value = (text or "").strip()
-    if not value:
-        return False
-    if value.endswith(("，", ",", "、", "：")):
-        return True
-    core = value.rstrip("。！？!?；; ")
-    return core.endswith(_CONTINUATION_TAILS)
-
-
-# 确认/取消这类话只有两三个字、且说完就不会再变，适合拿中间结果先去做预解析。
-# 不催终稿了：实测催了 3 秒没拿到结果，反而把会话关掉重建，晚了 6.7 秒。
-URGENT_COMMAND_WORDS = ("确认", "确定", "发单", "就这个", "取消", "不要了", "退单")
-URGENT_COMMAND_CHARS = 8
-
-
-def _looks_like_urgent_command(text: str) -> bool:
-    """是否是“已经说完、不会再补半句”的确认/取消类短指令。"""
-    core = text.strip().strip("。！？!?，,、 ").replace(" ", "")
-    if not core or len(core) > URGENT_COMMAND_CHARS:
-        return False
-    return any(word in core for word in URGENT_COMMAND_WORDS)
-
-
-# 地名“说完整了”的判据。只听到“东沙湖”这种半截地名不能预解析——
-# 中间结果还会继续长（东沙湖 → 东沙湖邻里中心），预解析出来的指纹必然对不上。
-# 判据：出现门牌号、楼宇/设施名、出入口、道路，或“从/到/去/在 + 三字以上地名”。
-PLACE_WORDS = (
-    "大厦", "大楼", "广场", "中心", "园区", "小区", "公寓", "花园", "酒店", "宾馆",
-    "饭店", "商场", "超市", "医院", "学校", "大学", "银行", "机场", "车站", "地铁",
-    "科技园", "工业园", "写字楼", "会所", "停车场", "车库", "码头", "服务区",
-    "大堂", "正门", "南门", "北门", "东门", "西门", "后门", "侧门", "门口", "入口", "出口",
-    "路", "街", "巷", "大道", "弄", "桥", "隧道", "站",
-)
-PLACE_NUMBER = re.compile(r"\d+\s*(号|栋|幢|楼|层|室)")
-PLACE_ASKS = ("哪里", "在哪", "什么", "怎么", "多少", "吗")
-PLACE_PREFIXES = ("从", "到", "去", "在", "回")
-
-
-def _looks_like_specific_place(text: str) -> bool:
-    """中间结果是否已经把地点说成“可定位的点位”。"""
-    core = text.strip().strip("。！？!?，,、 ")
-    if len(core) < 3:
-        return False
-    if any(word in core for word in PLACE_ASKS):
-        return False
-    if PLACE_NUMBER.search(core):
-        return True
-    if any(word in core for word in PLACE_WORDS):
-        return True
-    return any(
-        core.startswith(prefix) and len(core) >= len(prefix) + 3
-        for prefix in PLACE_PREFIXES
+def _asr_channel_session(channel: dict, callbacks: dict, device_uuid: str):
+    """按通道的 proto 造会话：binary 走二进制帧，json 走 rec_status 协议。"""
+    proto = str(channel.get("proto") or "binary").strip().lower()
+    cls = TelecomAsrSession if proto == "json" else StreamAsrSession
+    return cls(
+        device_uuid=device_uuid,
+        url=str(channel.get("url") or ""),
+        key=str(channel.get("key") or ""),
+        **callbacks,
     )
-
-
-# 这几个两三字的俗称其实足以当起点（"家""公司"是常用说法），不能追问
-VAGUE_PLACE_OK = ("家", "公司", "单位", "学校", "机场", "火车站", "地铁站", "门口", "楼下")
-
-
-def _looks_like_incomplete_place(text: str) -> bool:
-    """只有两三个字又没有地名特征的短词（"苏州""园区"），不足以当起点。"""
-    core = text.strip().strip("。！？!?，,、 ")
-    if not core or len(core) > 3:
-        return False
-    if any(word in core for word in VAGUE_PLACE_OK):
-        return False
-    return not _looks_like_specific_place(core)
-
-
-def _looks_like_new_trip(text: str) -> bool:
-    """这句是不是在讲一趟新的行程（"去苏州园区站""打车到九龙医院"）。
-
-    只认"去/到/往/回 + 地名"，且不含"从/出发"——含"从"的是在回答出发地。
-    """
-    if any(word in text for word in ("从", "出发", "起点")):
-        return False
-    return bool(re.search(r"(去|到|往|回)[\u4e00-\u9fa5]{2,}", text))
-
-
-# 用户回答候选位置时爱说"第一个/第二个"，语音识别会把它粘在一长串里
-# （"就是第一个收集部人啊"），直接送滴滴只换来一句"没听清"。
-_CHINESE_DIGITS = {
-    "一": "1", "二": "2", "两": "2", "三": "3", "四": "4",
-    "五": "5", "六": "6", "七": "7", "八": "8", "九": "9",
-}
-_ORDINAL = re.compile(r"(?:第|序号|选)\s*([一二两三四五六七八九1-9])")
-# 这些词一出现，说明上一轮是在让用户从多个候选里挑一个
-CHOICE_PROMPT_WORDS = ("选哪个位置", "请说名称或序号", "选一个")
-
-
-def _option_index(text: str) -> str:
-    """从"第一个/序号2/选三"里取出候选序号；取不到返回空串。"""
-    match = _ORDINAL.search(text or "")
-    if not match:
-        return ""
-    value = match.group(1)
-    return _CHINESE_DIGITS.get(value, value if value.isdigit() else "")
-
-
-# 滴滴一次会报三个候选点位，方言场景下名字长、识别又容易错，
-# 念三个既费时又难挑，按起点候选的做法只念前两个（第三个仍可报序号选）。
-_CANDIDATE_LIST = re.compile(r"(附近有多个位置：)([^。]+)")
-
-
-def _trim_candidates(text: str, keep: int = 2) -> str:
-    match = _CANDIDATE_LIST.search(text or "")
-    if not match:
-        return text
-    items = [item for item in match.group(2).split("、") if item.strip()]
-    if len(items) <= keep:
-        return text
-    return text[: match.start(2)] + "、".join(items[:keep]) + text[match.end(2) :]
-
-
-# 从"您是从A还是B上车吗"和"附近有多个位置：X、Y"里把候选抽出来，
-# 用户回答时优先按候选名确认，而不是让滴滴拿这句原文重新做地图搜索
-_ORIGIN_CHOICE = re.compile(r"您是从(.+?)还是(.+?)上车吗")
-_LIST_CHOICE = re.compile(r"附近有多个位置：([^。]+)")
-
-
-def _extract_candidates(text: str) -> list[str]:
-    match = _ORIGIN_CHOICE.search(text or "")
-    if match:
-        return [match.group(1).strip(), match.group(2).strip()]
-    match = _LIST_CHOICE.search(text or "")
-    if match:
-        return [item.strip() for item in match.group(1).split("、") if item.strip()]
-    return []
-
-
-def _char_overlap(a: str, b: str) -> float:
-    sa = {ch for ch in a if ch.strip("。！？，、()（）- ")}
-    sb = {ch for ch in b if ch.strip("。！？，、()（）- ")}
-    if not sa or not sb:
-        return 0.0
-    return len(sa & sb) / min(len(sa), len(sb))
-
-
-def _pick_candidate(text: str, candidates: list[str]) -> str:
-    """用户这句话是不是在指某个候选（"我从XX上车"）；是就返回该候选全名。"""
-    if not candidates:
-        return ""
-    core = text.strip().strip("。！？!?，,、 ").replace(" ", "")
-    for word in ("我从", "从", "我要", "我", "就", "选", "要", "在", "那个", "这个", "这边", "那边", "出发", "上车", "是"):
-        core = core.replace(word, "")
-    if len(core) < 2:
-        return ""
-    best, best_score = "", 0.0
-    for candidate in candidates:
-        name = candidate.split("(")[0].split("（")[0].split("-")[0].strip()
-        if core == candidate:
-            score = 2.2
-        elif name and core == name:
-            # 名字对上了但候选还带后缀（"…-江浙菜"），让完全一致的那个优先
-            score = 1.8
-        elif core in candidate or (name and core in name):
-            # 用户说得短、候选更长（"白塘景苑商业街" vs "…-江浙菜"）：越短越贴切
-            score = 1.5 - (len(candidate) - len(core)) / 100.0
-        elif candidate in core or (name and name in core):
-            score = 1.4
-        else:
-            score = _char_overlap(core, candidate)
-            if score >= 0.8:
-                # 长度越接近越可信：用户只说"白塘景苑商业街"，不该选成
-                # "白塘景苑商业街-江浙菜"
-                span = max(len(candidate), len(core), 1)
-                score -= abs(len(candidate) - len(core)) / span * 0.8
-        if score > best_score:
-            best, best_score = candidate, score
-    # 只按字面重合度兜底时要更严：用户说"白塘景苑东门"、候选是"白塘景苑商业街"，
-    # 共享"白塘景苑"四个字也能凑到 0.6 以上，会把明确说的门错认成商业街。
-    if len(core) < 6 and sum(1 for c in candidates if core in c) > 1:
-        # 只说了小区名（"白塘景苑"），几个候选都含它：哪一侧没说清，交给智能体再问
-        return ""
-    return best if best_score >= 0.8 else ""
-
-
-# 具体楼栋号：用户已经说到"3幢""20幢""12栋""5号楼"这种能钉死到一栋楼的地址
-_BUILDING_TOKEN = re.compile(
-    r"(?:[0-9]+|[一二三四五六七八九十百零]+)\s*(?:号楼|号院|单元|幢|栋|室)"
-)
-
-
-def _norm_building(token: str) -> str:
-    return re.sub(r"\s+", "", token or "").replace("栋", "幢").replace("号楼", "幢")
-
-
-def _has_building_number(text: str) -> bool:
-    return bool(_BUILDING_TOKEN.search(text or ""))
-
-
-def _pick_closest_candidate(text: str, candidates: list[str]) -> str:
-    """用户说的是"地名+楼栋号"时，从候选里挑最相近的一个。
-
-    楼栋号必须对上（用户说 20 幢，不能选成 29 幢），再按小区名的字重合度和
-    长度接近程度挑；挑不出来返回空串，让原来的候选流程兜底。
-    """
-    if not candidates:
-        return ""
-    core = (text or "").strip().strip("。！？!?，,、 ").replace(" ", "")
-    if not core:
-        return ""
-    user_b = _BUILDING_TOKEN.search(core)
-    user_b_token = _norm_building(user_b.group(0)) if user_b else ""
-    core_base = _BUILDING_TOKEN.sub("", core) if user_b else core
-    best, best_score = "", 0.0
-    for candidate in candidates:
-        cand_b = _BUILDING_TOKEN.search(candidate)
-        cand_b_token = _norm_building(cand_b.group(0)) if cand_b else ""
-        base = candidate.split("(")[0].split("（")[0].split("-")[0].strip()
-        base = _BUILDING_TOKEN.sub("", base)
-        score = _char_overlap(core_base, base) if core_base else 0.0
-        if core_base and base:
-            span = max(len(base), len(core_base), 1)
-            score -= abs(len(base) - len(core_base)) / span * 0.2
-        if user_b_token and cand_b_token:
-            score += 0.6 if user_b_token == cand_b_token else -0.4
-        if score > best_score:
-            best, best_score = candidate, score
-    return best if best_score >= 0.6 else ""
-
-
-# 上一轮网关替用户从候选里挑了一个并问"对吗"时，用户这些回答算同意
-_AFFIRM_WORDS = ("对", "是", "可以", "好的", "好", "行", "嗯", "没错", "就这个", "这个")
-_NEGATE_WORDS = ("不对", "不是", "不可以", "不行", "不要", "不用", "错了", "别", "不")
-
-
-def _is_affirmative(text: str) -> bool:
-    core = (text or "").strip().strip("。！？!?，,、 ").replace(" ", "")
-    if not core or any(word in core for word in _NEGATE_WORDS):
-        return False
-    return any(word in core for word in _AFFIRM_WORDS)
-
-
-def _looks_like_full_trip(text: str) -> bool:
-    """是不是完整重报了一趟行程（同时有起点和终点："从A到B"）。"""
-    return bool(re.search(r"从.{1,}(?:到|去|往).{1,}", text or ""))
-
-
-def _split_question(text: str) -> tuple[str, str]:
-    """把结尾的问句从长播报里拆出来单独合成。
-
-    只在"前面有完整句号、结尾是问句"这种稳妥情况下拆：长播报被打断时，
-    用户至少能听到"要选哪个"这句；拆不准就不拆，避免把话截断。
-    """
-    value = (text or "").strip()
-    if len(value) < 12 or not value.endswith(("？", "?")):
-        return value, ""
-    start = value.rfind("。") + 1
-    info, question = value[:start].strip(), value[start:].strip()
-    if len(info) < 6 or not question or len(question) > 30:
-        return value, ""
-    return info, question
-
-
-def _same_utterance(final: str, earlier: str) -> bool:
-    """终稿是否就是刚才预解析的那一句（允许长一点/短一点）。"""
-    a = final.strip().strip("。！？!?，,、 ").replace(" ", "")
-    b = earlier.strip().strip("。！？!?，,、 ").replace(" ", "")
-    if not a or not b:
-        return False
-    return a == b or a.startswith(b) or b in a or a in b
-
-
-# 智能体的订单事件里带 emoji 和项目符号（"💡 温馨提示：• 退款将原路返回"），
-# 送去合成会被念成“灯泡”“圆点”，直接抹掉。
-_EMOJI = re.compile(
-    "[\U0001F300-\U0001FAFF\U00002600-\U000027BF\U00002B00-\U00002BFF"
-    "\U0001F000-\U0001F0FF\uFE0F\u20E3\u2022\u00B7]"
-)
-
-
-def _speakable(text: str) -> str:
-    """把订单事件文本清成适合朗读的一句：去 emoji、去项目符号。"""
-    cleaned = _EMOJI.sub("", text or "")
-    cleaned = cleaned.replace("•", " ").replace("|", "，")
-    return " ".join(cleaned.split())
-
-
-# 车牌（苏EBZ3889 这类）。同一车牌 + 同一状态只播一次：
-# 实测滴滴会连推两条“已为您匹配到倪师傅…1.3 公里”“…1.1 公里”，
-# 文案不同但信息相同，全播出来等于让用户听两遍。
-CAR_PLATE = re.compile(
-    r"[京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼]"
-    r"[A-Z][A-Z0-9]{4,6}"
-)
-
-
-def _announce_key(text: str, status: str) -> tuple[str, str] | None:
-    """同一司机同一状态只播一次的键；没车牌（例如找车阶段）返回 None。"""
-    match = CAR_PLATE.search(text or "")
-    if not match:
-        return None
-    return (match.group(0), (status or "").strip())
 
 
 # 中间结果要稳定这么久才值得送去预解析（星辰会逐字往外吐，一直在变）
@@ -492,28 +206,7 @@ _ENROLL_OWNER = re.compile(r"^(登记|注册|录入).{0,6}(声音|声纹)")
 _ENROLL_MEMBER = re.compile(r"^添加家人[，,]?\s*(?P<name>.*)$")
 _ENROLL_DROP = re.compile(r"^删除家人[，,]?\s*(?P<name>.*)$")
 _ENROLL_CANCEL = re.compile(r"^取消(登记|注册)$")
-# 对"要继续等吗"的回答：本地消化，不发给滴滴（滴滴流程里没有"继续等待"这一步）
-_WAIT_REPLY = re.compile(r"(继续等|继续等待|再等|等着|等一下|等等|不等了|不用等)")
-# "不等了/不要车了"这类回答其实是要取消，不能和"继续等"混在一起处理
-_WAIT_REFUSE_WORDS = (
-    "不等", "不要等", "不用等", "别等", "不需要等", "不继续等", "不要继续等",
-    "不坐了", "不叫了", "不要车", "不要了", "取消", "退单", "不想要了",
-)
-# 明确要取消订单的说法。问句（"司机取消了吗"）不能算，见 _looks_like_cancel。
-_CANCEL_WORDS = (
-    "取消", "退单", "不要车", "不坐了", "不叫了", "别叫了", "不要了", "不想要了",
-)
 
-
-def _looks_like_cancel(text: str) -> bool:
-    """这句是不是要取消订单；"取消了吗/司机到了吗"这类问句不算。"""
-
-    core = (text or "").strip().strip("。！？!?，,、 ")
-    if not core or len(core) > 16:
-        return False
-    if any(word in core for word in ("吗", "么", "没", "到哪", "多久", "查询", "还有", "怎么")):
-        return False
-    return any(word in core for word in _CANCEL_WORDS)
 # 声纹要有足够长的人声才判得准：CAM++ 在 0.5 秒以下基本是随机分，
 # "是的""可以"这种确认短语会被误判成"不是本人"（实测 0.49 / 0.27）。
 # 低于这个时长不判定，改用本会话已经确认过的身份。
@@ -537,35 +230,6 @@ def _device_trust(device_id: str) -> str:
     return name if time.monotonic() - at <= VOICEPRINT_DEVICE_TRUST_SECONDS else ""
 
 
-def _speech_seconds(pcm: bytes) -> float:
-    """估算一段音频里真正有人声的总时长（60ms 一帧，RMS 过 VAD 门限）。"""
-
-    samples = memoryview(pcm).cast("h")
-    frame = 16000 * 60 // 1000
-    total = 0
-    for start in range(0, len(samples) - frame + 1, frame):
-        chunk = samples[start : start + frame]
-        rms = (sum(s * s for s in chunk) / frame) ** 0.5
-        if rms >= VAD_RMS_THRESHOLD:
-            total += 1
-    return total * 0.06
-
-
-def _looks_like_order_query(text: str) -> bool:
-    """问"我的订单/司机接单/取消了没"：必须去查滴滴，不能重新问出发地。"""
-
-    if not text:
-        return False
-    # "帮我叫个车""叫辆快车"是新下单，不是查询
-    if any(word in text for word in ("叫车", "打车", "帮我叫", "叫一辆", "叫个车", "叫辆")):
-        return False
-    return any(
-        word in text
-        for word in (
-            "订单", "接单", "司机", "我的车", "刚才的车", "取消了",
-            "还有没有单", "车到", "还没到", "到哪了",
-        )
-    )
 # 从滴滴回复里扒出起终点，用于"报价前先上屏"的占位文字
 _TRIP_ORIGIN = re.compile(r"起点[:：]?\s*([^，,。；;、]{2,30})")
 _TRIP_DEST = re.compile(r"终点[:：]?\s*([^，,。；;、]{2,30})")
@@ -587,11 +251,7 @@ def _voiceprint_store() -> VoiceprintStore:
             retry=Config.VOICEPRINT_RETRY,
         )
     return _VOICEPRINTS
-# 设备侧不做“说完自动停”，完全等星辰自己的静音判断又偏慢。这里用能量门限
-# 做服务端 VAD：听到过说话后静音 2 秒，就主动给星辰发结束标记，让它立刻出终稿。
-# 1.2 秒实测会把“从苏州园区东沙湖邻里中心到苏州站”从中间切断（前半句先送去
-# 追问，后半句 12 秒后才到），所以保留 2 秒。
-VAD_RMS_THRESHOLD = 600
+
 # 连续多少帧（60ms/帧）超阈值才认作“用户开口”。取 3 帧 = 180ms：
 # 实测用户说完话 1.7 秒后会有一帧 RMS 2834 的尾音，1 帧就推进轮次会把
 # 滴滴刚返回、还没开播的回复整段作废（设备一声不响停在聆听中）。
@@ -672,23 +332,16 @@ ASR_IDLE_REBUILD_SECONDS = 12.0
 ASR_RETRY_MAX_DELAY = 30.0
 # 连着一整轮（6 次）都建不起来就告诉用户一句，别让他对着空气反复说话。
 ASR_NOTICE_ROUNDS = 1
-# 每一段文字是独立合成、独立编码的，段与段接缝处的波形是硬切，
-# 设备解码出来就是一声"啪"（两个字中间的爆音）。用 8 毫秒线性淡入淡出抹平。
-FADE_MS = 8
-# —— 播报卡顿/吃字取证（只统计、不改播报行为）——
-# 合成音频里连续静音超过这么久，听感上就是一次"卡一下"
-SILENCE_WINDOW_MS = 20
-SILENCE_LEVEL = 200
-SILENCE_GAP_MIN_MS = 300
+# 同一句"识别服务暂时不可用"最多每分钟说一次：上游抖动往往持续几十秒，
+# 每轮都提示会让设备反复打断用户。
+ASR_NOTICE_COOLDOWN = 60.0
+
 # 固定短话术的预合成缓存：第二次说同一句时直接用上次的 opus 帧，
 # 屏幕显示文字的同时就能出声，不用再等 0.9 秒的星辰合成。
 SPEECH_CACHE_MAX_CHARS = 40
 SPEECH_CACHE_MAX_ENTRIES = 40
 _SPEECH_CACHE: dict[tuple[str, str], list[bytes]] = {}
-# 句内静音压缩：合成音频里超过这个长度的内部停顿只保留这么长。
-# 星辰实测会在句中留 0.42 秒空白，听起来就是"卡一下"，压到 0.2 秒既听不出
-# 停顿又能省掉一半空等。
-SILENCE_KEEP_MS = 200
+
 # 4G 掉线时如果正播到一半，按 device_id 记下这段文字；设备重连后补播一次。
 # 链路断了没法凭空恢复，但至少别让用户漏掉已经报价的内容。
 INTERRUPTED_SPEECH_TTL_SECONDS = 120.0
@@ -708,184 +361,6 @@ SEND_STALL_WARN = 0.3
 # 期间用户再唤醒可以接着说"选特惠快车"，不必从目的地重新讲。
 FLOW_KEEP_SECONDS = 600.0
 _FLOW_KEEP_UNTIL: dict[str, float] = {}
-
-
-def take_sentences(buffer: str) -> tuple[list[str], str]:
-    """从流式文本中切出可立即朗读的完整句子。"""
-    chunks: list[str] = []
-    start = 0
-    for index, char in enumerate(buffer):
-        if char in SENTENCE_ENDS:
-            piece = buffer[start : index + 1].strip()
-            if piece:
-                chunks.append(piece)
-            start = index + 1
-
-    rest = buffer[start:]
-    # 没有标点但已经很长，就在逗号处切一段，避免干等
-    while len(rest) >= STREAM_FLUSH_CHARS:
-        window = rest[:STREAM_FLUSH_CHARS]
-        cut = max(window.rfind("，"), window.rfind(","), window.rfind("、"))
-        if cut > STREAM_FLUSH_CHARS // 2:
-            chunks.append(rest[: cut + 1].strip())
-            rest = rest[cut + 1 :]
-        else:
-            chunks.append(window.strip())
-            rest = rest[STREAM_FLUSH_CHARS:]
-    return [c for c in chunks if c], rest
-
-
-def _first_loud(pcm: bytes, rate: int, threshold: int = 200, margin_ms: int = 20) -> int | None:
-    """返回第一个有声样本的位置（保留声响前 20ms 余量），整段静音时返回 None。"""
-    samples = memoryview(pcm[: len(pcm) // 2 * 2]).cast("h")
-    margin = rate * margin_ms // 1000
-    for index, sample in enumerate(samples):
-        if abs(sample) >= threshold:
-            return max(0, index - margin)
-    return None
-
-
-def _last_loud(pcm: bytes, rate: int, threshold: int = 200, margin_ms: int = 60) -> int | None:
-    """返回最后一个有声样本之后的位置（保留 60ms 尾音），整段静音时返回 None。"""
-    samples = memoryview(pcm[: len(pcm) // 2 * 2]).cast("h")
-    margin = rate * margin_ms // 1000
-    for index in range(len(samples) - 1, -1, -1):
-        if abs(samples[index]) >= threshold:
-            return min(len(samples), index + margin)
-    return None
-
-
-def _fade_edges(pcm: bytes, samples: int, *, fade_in: bool) -> bytes:
-    """给 16 bit 单声道 PCM 的头或尾做线性淡变，抹平拼接处的爆音。"""
-    buf = bytearray(pcm)
-    total = len(buf) // 2
-    count = min(samples, total)
-    if count <= 0:
-        return bytes(buf)
-    view = memoryview(buf).cast("h")
-    for i in range(count):
-        index = i if fade_in else total - count + i
-        gain = (i / count) if fade_in else ((count - i) / count)
-        view[index] = int(view[index] * gain)
-    return bytes(buf)
-
-
-class _SilenceScan:
-    """统计合成音频内部的静音段，用来区分卡顿来自"音频本身"还是"播放/网络"。
-
-    只统计、不改音频：每 20ms 取窗口峰值，低于门限算静音，连续静音超过
-    SILENCE_GAP_MIN_MS 记一处。用户听到卡顿时，如果这里也报"段内静音"，
-    说明星辰回来的音频中间本来就是空的（我们没丢帧也救不回来）；
-    如果这里是 0，卡顿就发生在下发/设备播放侧。
-    """
-
-    def __init__(self, rate: int):
-        self.step = max(1, rate * SILENCE_WINDOW_MS // 1000)
-        self.step_bytes = self.step * 2
-        self.carry = b""
-        self.run_ms = 0
-        self.gaps: list[float] = []
-
-    def feed(self, pcm: bytes) -> None:
-        data = self.carry + pcm if self.carry else pcm
-        usable = len(data) // self.step_bytes * self.step_bytes
-        self.carry = bytes(data[usable:])
-        view = memoryview(data[:usable]).cast("h")
-        for start in range(0, len(view), self.step):
-            window = view[start : start + self.step]
-            if max(window) < SILENCE_LEVEL and min(window) > -SILENCE_LEVEL:
-                self.run_ms += SILENCE_WINDOW_MS
-                continue
-            self._flush()
-
-    def _flush(self) -> None:
-        if self.run_ms >= SILENCE_GAP_MIN_MS:
-            self.gaps.append(self.run_ms / 1000.0)
-        self.run_ms = 0
-
-    def result(self) -> tuple[int, float, float]:
-        """返回（段内静音处数, 合计秒, 最长秒）。"""
-        self._flush()
-        if not self.gaps:
-            return 0, 0.0, 0.0
-        return len(self.gaps), sum(self.gaps), max(self.gaps)
-
-
-class _SilenceSqueeze:
-    """把句子内部过长的静音压短。
-
-    只压缩句中静音：每 20ms 取窗口峰值判断，一段静音只保留前 SILENCE_KEEP_MS，
-    其余样本直接丢掉。句首句尾的静音由 _first_loud/_last_loud 负责，这里不动，
-    否则会把整句开头切得太硬。
-    """
-
-    def __init__(self, rate: int, keep_ms: int = SILENCE_KEEP_MS):
-        self.step = max(1, rate * SILENCE_WINDOW_MS // 1000)
-        self.step_bytes = self.step * 2
-        self.keep_steps = max(1, keep_ms // SILENCE_WINDOW_MS)
-        self.carry = b""
-        self.run = 0
-
-    def process(self, pcm: bytes) -> bytes:
-        data = self.carry + pcm if self.carry else pcm
-        usable = len(data) // self.step_bytes * self.step_bytes
-        self.carry = bytes(data[usable:])
-        view = memoryview(data[:usable]).cast("h")
-        out = bytearray()
-        for start in range(0, len(view), self.step):
-            window = view[start : start + self.step]
-            if max(window) < SILENCE_LEVEL and min(window) > -SILENCE_LEVEL:
-                self.run += 1
-                if self.run > self.keep_steps:
-                    continue
-            else:
-                self.run = 0
-            out += window.tobytes()
-        return bytes(out)
-
-    def flush(self) -> bytes:
-        rest, self.carry = self.carry, b""
-        return bytes(rest)
-
-
-class _DeClicker:
-    """抹平合成流内部的单点阶跃。
-
-    星辰给长句自行拼接多个音块，接缝处波形不连续，解码出来就是“叭”的一声
-    （实测出现在句中 8.25s / 11.61s，阶跃约 0.26）。这里逐样本检查相邻差值，
-    超过门限就把其后的一小段从上一个样本线性过渡过去，把台阶变成斜坡。
-    """
-
-    def __init__(self, fade_samples: int, threshold: float = 0.25):
-        self.fade = fade_samples
-        self.threshold = threshold * 32768
-        self.prev: int | None = None
-        # 末尾留一小段不发出去，保证斜坡不会被块边界截断
-        self.carry = bytearray()
-
-    def process(self, pcm: bytes) -> bytes:
-        buf = bytes(self.carry) + pcm
-        samples = list(memoryview(buf).cast("h"))
-        total = len(samples)
-        emit = max(0, total - self.fade)
-        out = samples[:emit]
-        prev = self.prev
-        for i in range(emit):
-            sample = out[i]
-            if prev is not None and abs(sample - prev) >= self.threshold:
-                span = min(self.fade, emit - i)
-                for k in range(span):
-                    weight = (k + 1) / (span + 1)
-                    out[i + k] = int(out[i + k] * weight + prev * (1 - weight))
-            prev = out[i]
-        self.prev = prev
-        self.carry = bytearray(buf[emit * 2 :])
-        return array.array("h", out).tobytes()
-
-    def flush(self) -> bytes:
-        rest = bytes(self.carry)
-        self.carry.clear()
-        return rest
 
 
 def ota_payload() -> dict:
@@ -921,7 +396,7 @@ class DeviceSession:
         self.version = 1
         self.decoder = OpusDecoder()
         self.tts = None
-        self.asr: AsrSession | None = None
+        self.asr: StreamAsrSession | TelecomAsrSession | None = None
         self.asr_task: asyncio.Task | None = None
         self.tts_queue: asyncio.Queue[tuple[int, str]] = asyncio.Queue()
         self.tts_worker: asyncio.Task | None = None
@@ -975,6 +450,9 @@ class DeviceSession:
         # 最近一次收到设备上行音频的时间，以及"设备不上行"告警的限流时刻
         self._last_audio_at = 0.0
         self._no_audio_notice_at = 0.0
+        # 上一拍的播报状态：播报结束（播完或被打断）时把上行计时归零，
+        # 否则播报期本来就不推流的那十几秒会被算成"设备侧没在推流"
+        self._was_speaking = False
         # 服务端 VAD：判断用户这一句是否已经说完
         self._vad_speaking = False
         self._vad_last_voice = 0.0
@@ -1002,9 +480,9 @@ class DeviceSession:
         self._question_replayed = 0
         # 播报期只挂起推流、不关连接：一条通道能跨播报复用，建连次数少一半
         self._asr_paused = False
-        # 连续失败轮数，以及"已经提示过用户"的标记
+        # 连续失败轮数，以及上次提示用户的时间（用于限制提示频率）
         self._asr_fail_rounds = 0
-        self._asr_notice_shown = False
+        self._asr_notice_at = 0.0
         # 连续"通道活着却一个字都不吐"的重建次数：够了就告诉用户别干等
         self._asr_rebuild_count = 0
         # 最近 6 秒上行语音：通道重建后整段重推，避免只送半句尾巴
@@ -1541,41 +1019,49 @@ class DeviceSession:
             return
         self._opening_asr = True
         holder: dict[str, object] = {}
-        # 方言 ASR 挂了就先走普通话兜底；到时间了再试一次方言，通了就切回去
-        use_fallback = False
-        if _FALLBACK_ASR_CLASS is not None and _ASR_FALLBACK["active"]:
-            waited = time.monotonic() - _ASR_FALLBACK["probe_at"]
-            if waited >= ASR_FALLBACK_PROBE_SECONDS:
-                logger.info("兜底已用 %.0f 秒，先试一次方言 ASR", waited)
-            else:
-                use_fallback = True
+        channels = Config.ASR_CHANNELS or [{"name": "默认"}]
+        total = len(channels)
+        # 上次成功的通道优先；备用通道用满探测期就回主通道试一次，通了自动切回去
+        start = _ASR_STATE["index"] % total
+        if start and time.monotonic() - _ASR_STATE["since"] >= ASR_FALLBACK_PROBE_SECONDS:
+            logger.info(
+                "备用识别通道已用 %.0f 秒，先试回主通道",
+                time.monotonic() - _ASR_STATE["since"],
+            )
+            start = 0
 
         async def _on_session_end() -> None:
             await self._on_asr_end(holder.get("s"))
 
         try:
+            deadline = time.monotonic() + ASR_POOL_BUDGET_SECONDS
             for attempt in range(6):
                 if not self.listening or self.asr is not None:
                     return
+                if not Config.TELECOM_MOCK and time.monotonic() > deadline:
+                    logger.warning(
+                        "识别通道池 %.0f 秒内没建成，等下一轮退避",
+                        ASR_POOL_BUDGET_SECONDS,
+                    )
+                    break
+                index = (start + attempt) % total
+                channel = channels[index]
+                name = _channel_name(channel, index)
                 if Config.TELECOM_MOCK:
                     session = MockAsrSession(
                         on_partial=self._on_partial,
                         on_sentence=self._on_sentence,
                         on_end=_on_session_end,
                     )
-                elif use_fallback and _FALLBACK_ASR_CLASS is not None:
-                    session = _FALLBACK_ASR_CLASS(
-                        on_partial=self._on_partial,
-                        on_sentence=self._on_sentence,
-                        on_end=_on_session_end,
-                        device_uuid=self.device_id,
-                    )
                 else:
-                    session = AsrSession(
-                        on_partial=self._on_partial,
-                        on_sentence=self._on_sentence,
-                        on_end=_on_session_end,
-                        device_uuid=self.device_id,
+                    session = _asr_channel_session(
+                        channel,
+                        {
+                            "on_partial": self._on_partial,
+                            "on_sentence": self._on_sentence,
+                            "on_end": _on_session_end,
+                        },
+                        self.device_id,
                     )
                 holder["s"] = session
                 t_attempt = time.monotonic()
@@ -1583,30 +1069,15 @@ class DeviceSession:
                     await session.start()
                 except Exception as exc:
                     logger.warning(
-                        "星辰 ASR 会话建立失败（耗时 %.1f 秒，%s），重试 %s/6",
+                        "识别通道「%s」建立失败（耗时 %.1f 秒，第 %d/6 次）：%s",
+                        name,
                         time.monotonic() - t_attempt,
-                        exc,
                         attempt + 1,
+                        exc,
                     )
-                    if not use_fallback and _FALLBACK_ASR_CLASS is not None:
-                        # 方言通道建不起来：本轮后面的重试直接改用普通话，别让用户干等
-                        use_fallback = True
-                        _ASR_FALLBACK["active"] = True
-                        _ASR_FALLBACK["probe_at"] = time.monotonic()
-                        logger.warning("方言 ASR 建不起来，本次改用普通话 ASR 兜底（%s）", exc)
-                        if (
-                            not _ASR_FALLBACK["notice_shown"]
-                            and self.listening
-                            and not self.speaking
-                        ):
-                            _ASR_FALLBACK["notice_shown"] = True
-                            await self.tts_queue.put(
-                                (
-                                    self.turn_id,
-                                    "方言识别暂时不可用，我先用普通话识别，请用普通话再说一次。",
-                                )
-                            )
-                    await asyncio.sleep(0.2 * (attempt + 1))
+                    # 备用通道照样听得懂方言，用户不需要知道切换这回事：
+                    # 播一句"通道有问题"只会打断他，还白花一次合成与播报时间
+                    await asyncio.sleep(0.15 + random.uniform(0, 0.15))
                     continue
                 if not self.listening or self.asr is not None or self.speaking:
                     # 收尾过程中用户又开始说话，或者已经进入播报（播报期不上行），
@@ -1646,18 +1117,20 @@ class DeviceSession:
                         session.push_pcm(bytes(self.pending_pcm))
                         self.pending_pcm.clear()
                 self._asr_fail_rounds = 0
-                self._asr_notice_shown = False
+                self._asr_notice_at = 0.0
                 self._asr_retry_at = 0.0
-                if use_fallback:
-                    if not _ASR_FALLBACK.get("logged"):
-                        _ASR_FALLBACK["logged"] = True
-                        logger.warning("本次识别使用普通话 ASR 兜底（方言通道不可用）")
-                elif _ASR_FALLBACK["active"]:
-                    _ASR_FALLBACK["active"] = False
-                    _ASR_FALLBACK["notice_shown"] = False
-                    _ASR_FALLBACK["logged"] = False
-                    logger.info("方言 ASR 已恢复，切回方言识别")
-                logger.info("星辰 ASR 会话已建立（%s）", asr_stats_text())
+                if index != _ASR_STATE["index"]:
+                    _ASR_STATE["index"] = index
+                    _ASR_STATE["logged"] = False
+                    if index:
+                        _ASR_STATE["since"] = time.monotonic()
+                        logger.warning("识别通道降级到备用「%s」", name)
+                    else:
+                        logger.info("主识别通道已恢复，切回「%s」", name)
+                if index and not _ASR_STATE["logged"]:
+                    _ASR_STATE["logged"] = True
+                    logger.warning("本次识别使用备用通道「%s」", name)
+                logger.info("星辰 ASR 会话已建立（%s · %s）", name, asr_stats_text())
                 self._asr_active_at = time.monotonic()
                 if self._deferred_finalize:
                     # 建连期间用户已经说完，补做一次收尾，别把这一句丢掉
@@ -1680,15 +1153,22 @@ class DeviceSession:
         )
         if (
             self._asr_fail_rounds >= ASR_NOTICE_ROUNDS
-            and not self._asr_notice_shown
+            and self._asr_notice_due()
             and self.listening
             and not self.speaking
         ):
-            self._asr_notice_shown = True
             logger.warning("识别服务连续不可用，向用户播报提示")
             await self.tts_queue.put(
                 (self.turn_id, "识别服务暂时不可用，请稍等一下再说。")
             )
+
+    def _asr_notice_due(self) -> bool:
+        """识别不可用提示的限流：同一分钟内只播一次。"""
+        now = time.monotonic()
+        if now - self._asr_notice_at < ASR_NOTICE_COOLDOWN:
+            return False
+        self._asr_notice_at = now
+        return True
 
     async def _stop_listening(self):
         self.listening = False
@@ -1870,7 +1350,7 @@ class DeviceSession:
             self._asr_text_at = self._partial_at
             # 通道在正常出字：重建计数归零，重推用的历史语音也没必要留了
             self._asr_rebuild_count = 0
-            self._asr_notice_shown = False
+            self._asr_notice_at = 0.0
             self._replay_ring.clear()
             if self.speaking:
                 logger.info(
@@ -2158,7 +1638,7 @@ class DeviceSession:
         self._asr_text_at = self.last_activity
         # 通道已经给出终稿：重建计数归零，历史语音不必再重推
         self._asr_rebuild_count = 0
-        self._asr_notice_shown = False
+        self._asr_notice_at = 0.0
         self._replay_ring.clear()
         if text and self.speaking and not self._barging:
             # 刚刚已经处理过同一句（星辰把一句话吐两遍终稿，第二遍迟到 1~2 秒）：
@@ -2520,6 +2000,13 @@ class DeviceSession:
             self._last_handled_turn = turn
             self._last_handled_clean = clean
             self._last_handled_at = handled_at
+            # 上一轮回复还没播完就来了新的一句（ASR 常把一句话拆成两段终稿）：
+            # 旧轮必须作废，否则两段回复会叠在一起播——实测"起点改好了"和
+            # "终点改好了"同时响，用户听到的是两条互相矛盾的确认。
+            if self.pending_replies > 0 or self._tts_busy or not self.tts_queue.empty():
+                self.turn_id += 1
+                turn = self.turn_id
+                logger.info("上一轮回复未播完，作废旧回复后按新的一句处理：%s", text[:20])
             # 记下用户原话：后面判断"是否已经说到具体楼栋号"要用
             self._last_user_text = text
             # 用户开口了：上一段回复的候选追问尾巴不再抑制
@@ -2698,6 +2185,13 @@ class DeviceSession:
                             (turn, "刚才的对话断了，我们重新来：请说帮我叫个车去哪里。")
                         )
                         self._last_reply_turn = turn
+            except AgentBusinessError as exc:
+                # 业务错误要报具体原因，且不能计入"没听懂"的连击，否则会把已经
+                # 走完一半的流程整段丢掉（实测预估过期被当成没听懂，退回到问起点）。
+                logger.info("智能体业务错误，直接播报原因：%s", exc.message)
+                self._not_understood_streak = 0
+                if not self.abort_event.is_set() and turn == self.turn_id:
+                    await self._enqueue_reply(turn, exc.message)
             except Exception:
                 logger.exception("滴滴打车智能体调用失败")
             finally:
@@ -2746,6 +2240,9 @@ class DeviceSession:
                     await self._synthesize(text, turn)
             except Exception:
                 logger.exception("TTS 播放失败")
+                # 一个字都没合成出来：别让设备停在播报态干等 SPEAK_START_TIMEOUT，
+                # 把开播计时清零，收尾逻辑最多再等 0.8 秒尾音就发 tts stop、恢复推流。
+                self._speak_started_at = 0.0
             finally:
                 self._tts_busy = False
                 self.tts_queue.task_done()
@@ -3125,20 +2622,36 @@ class DeviceSession:
         """
         while True:
             await asyncio.sleep(1.0)
+            now = time.monotonic()
+            # 播报刚结束（正常播完或被本地打断）：上行从这一刻重新计时。
+            # 设备在播报期按设计不上行，不归零的话每轮长播报后都会误报
+            # "聆听中已 18 秒没有收到设备上行音频"。
+            if self._was_speaking and not self.speaking:
+                self._last_audio_at = now
+            self._was_speaking = self.speaking
             # 设备到底有没有在上行：聆听中却长时间一帧都没有，说明卡在设备侧
             # （麦克风没恢复/上行断了），跟识别通道无关，日志里必须能区分开。
             if (
                 self.listening
                 and not self.speaking
                 and self._last_audio_at
-                and time.monotonic() - self._last_audio_at > 8.0
-                and time.monotonic() >= self._no_audio_notice_at
+                and now - self._last_audio_at > 8.0
+                and now >= self._no_audio_notice_at
             ):
-                self._no_audio_notice_at = time.monotonic() + 8.0
+                self._no_audio_notice_at = now + 8.0
                 logger.warning(
                     "聆听中已 %.0f 秒没有收到设备上行音频（设备侧没在推流）",
-                    time.monotonic() - self._last_audio_at,
+                    now - self._last_audio_at,
                 )
+                # 超过 20 秒一帧都没有，基本可以确定设备已经不在聆听（播完回待机、
+                # 重连后没恢复等）。本地 listening 比设备旧就会一直去补建 ASR
+                # 通道，白白占着星辰的连接。这里只修正本地标志，不下发指令。
+                if now - self._last_audio_at > 20.0:
+                    logger.info(
+                        "连续 %.0f 秒无上行，判定设备已离开聆听，修正本地状态",
+                        now - self._last_audio_at,
+                    )
+                    self.listening = False
             # 聆听期间必须有识别通道：被星辰拒绝后在这里持续补建。
             # 播报期间不补建：设备不上行，建了也只会闲置到被星辰关掉。
             if (
@@ -3185,8 +2698,7 @@ class DeviceSession:
                 # 别让用户继续对着空气说话（原来只在整轮 6 次全失败时才提示，
                 # 而实测多数是"第 2~4 次就建连成功"，永远等不到那句提示）。
                 self._asr_rebuild_count += 1
-                if self._asr_rebuild_count >= 2 and not self._asr_notice_shown:
-                    self._asr_notice_shown = True
+                if self._asr_rebuild_count >= 2 and self._asr_notice_due():
                     logger.warning("识别通道连续 %d 次重建无结果，提示用户", self._asr_rebuild_count)
                     await self.tts_queue.put(
                         (self.turn_id, "识别服务暂时不可用，请稍等一下再说。")

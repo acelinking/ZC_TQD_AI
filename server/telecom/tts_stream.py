@@ -1,10 +1,18 @@
-"""星辰 Xing-Audio4.0-TTS-Streaming（方言音色）接入。
+"""星辰语音合成接入（TTS 通道池）。
 
 接口与 telecom.tts.TelecomTtsClient 一致：`synthesize(text)` 是 async generator，
 吐 PCM（24kHz / 16bit / 单声道），app.py 通过 VOICE_PROVIDER 选择实现。
-上行是 JSON（request-oneshot），下行是专属二进制帧：type=3 为音频、type=15 为会话结束。
+
+通道池按 Config.TTS_CHANNELS 的顺序走：主通道 0.5 秒建不起来就立刻切备用1，
+再 0.5 秒切备用2；同一时刻只有一条通道在合成，不会重复计费。
+每条通道自带协议：
+  binary —— 专属二进制帧（xingTtsStreaming/llm-tts，支持 voice 音色）
+  json   —— JSON 文本回执，音频在 result.audio 里（tts/stream、超多方言），
+            不支持 voice 参数，采样率也不一定等于设备输出，需要网关内重采样
 """
+import array
 import asyncio
+import base64
 import json
 import logging
 import re
@@ -22,9 +30,8 @@ MSG_SESSION_END = 0b1111
 MAX_TEXT_CHARS = 480
 # 单段合成本身挂死时的硬上限（app 侧还有首包/包间隔熔断）
 RECV_TIMEOUT = 15.0
-# 合成失败重试次数与单次握手超时：网络抖动时最坏等待 = 次数 × 超时 ≈ 10 秒
-TTS_RETRIES = 2
-TTS_OPEN_TIMEOUT = 5.0
+# 一整池（3 条通道 × 0.5 秒）都失败后再走一圈，最坏约 3 秒放弃
+TTS_ROUNDS = 2
 
 
 def _split_text(text: str) -> list:
@@ -59,109 +66,204 @@ def _parse_frame(data: bytes):
     return msg_type, data[base + 8 : base + 8 + payload_size]
 
 
+def channel_name(channel: dict, index: int) -> str:
+    return str(channel.get("name") or f"通道{index + 1}")
+
+
+class _Resampler:
+    """按固定倍率做线性插值，只用于采样率与设备输出不一致的通道（16k → 24k）。
+
+    分块进来，逐块拼出去：块与块之间靠 _tail（上一块末样本）和 _pos（小数位置）
+    接上，避免每个 12800 字节的小包都产生一次断点。
+    """
+
+    def __init__(self, src_rate: int, dst_rate: int):
+        self._step = src_rate / dst_rate
+        self._pos = 0.0
+        self._tail = 0
+        self._primed = False
+
+    def push(self, pcm: bytes) -> bytes:
+        data = array.array("h")
+        data.frombytes(pcm[: len(pcm) // 2 * 2])
+        total = len(data)
+        if total < 2:
+            return b""
+        if not self._primed:
+            self._tail = data[0]
+            self._primed = True
+        samples = [self._tail]
+        samples.extend(data)
+        out = array.array("h")
+        pos = self._pos
+        while pos < total - 1:
+            index = int(pos) + 1
+            frac = pos - int(pos)
+            start = samples[index]
+            end = samples[index + 1]
+            value = start + (end - start) * frac
+            out.append(int(max(-32768, min(32767, value))))
+            pos += self._step
+        self._pos = pos - total
+        self._tail = data[-1]
+        return out.tobytes()
+
+
 class StreamTtsClient:
-    """一次合成一条连接（request-oneshot），与方言项目的用法一致。"""
+    """一次合成走通道池：先用主通道，建不起来立刻换下一条。"""
 
     def __init__(self, device_uuid: str = ""):
         self._device_uuid = device_uuid or "xiaozhi-gateway"
         self._lock = asyncio.Lock()
-
-    def _headers(self) -> dict:
-        return {
-            "Content-Type": "application/json",
-            "Device-Uuid": self._device_uuid,
-            "Authorization": f"Bearer {Config.TELEAI_API_KEY}",
-        }
 
     async def synthesize(self, text: str, voice: str | None = None):
         if not text or not text.strip():
             return
         async with self._lock:
             for piece in _split_text(text):
-                async for pcm in self._stream_once(piece, voice):
+                async for pcm in self._stream_piece(piece, voice):
                     yield pcm
 
-    async def _stream_once(self, text: str, voice: str | None = None):
-        request = {
-            "req_id": uuid.uuid4().hex,
-            "event": "request-oneshot",
-            "text": text,
-            "voice": voice or Config.TELEAI_TTS_VOICE,
-            "audio": {
-                "format": "pcm",
-                # 必须与设备侧/Opus 编码用的采样率一致，避免设备端再重采样
-                "sample_rate": Config.TELECOM_TTS_SAMPLE_RATE,
-            },
-            "speech": {
-                "speed": Config.TELECOM_TTS_SPEECH_RATE,
-                "volume": Config.TELECOM_TTS_VOLUME,
-                "pitch": 0,
-            },
-        }
+    async def _stream_piece(self, text: str, voice: str | None):
+        channels = Config.TTS_CHANNELS
         last_error: Exception | None = None
-        # 失败重试 2 次、单次握手 5 秒封顶：原来 3 次 × 8 秒，网络抖动时
-        # 最坏要等 20 多秒才死心，用户早就不耐烦了。缩短后最坏约 10 秒放弃，
-        # 代价是网络偶发抖动时更容易直接丢掉这一段（届时用户重说一句即可）。
-        for attempt in range(TTS_RETRIES):
-            emitted = False
-            ws = None
-            try:
-                ws = await connect_ws(
-                    Config.TELEAI_TTS_URL, self._headers(), open_timeout=TTS_OPEN_TIMEOUT
-                )
-                await ws.send(json.dumps(request, ensure_ascii=False))
-                while True:
-                    raw = await asyncio.wait_for(ws.recv(), timeout=RECV_TIMEOUT)
-                    if isinstance(raw, str):
-                        message = json.loads(raw)
-                        code = message.get("code")
-                        if code not in (10000, None):
-                            raise RuntimeError(
-                                f"方言 TTS 错误 code={code} message={message.get('message')}"
-                            )
-                        continue
-                    msg_type, payload = _parse_frame(raw)
-                    if msg_type == MSG_STREAM:
-                        if payload:
-                            emitted = True
-                            yield payload
-                    elif msg_type == MSG_SESSION_END:
-                        try:
-                            message = json.loads(payload.decode("utf-8"))
-                        except (UnicodeDecodeError, json.JSONDecodeError):
-                            break
-                        code = message.get("code")
-                        if code not in (10000, None):
-                            raise RuntimeError(
-                                f"方言 TTS 错误 code={code} message={message.get('message')}"
-                            )
-                        break
-                return
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                last_error = exc
-                if emitted:
-                    # 已经推过音频，重试会重复播报，直接放弃这一段
-                    logger.warning("方言 TTS 中途失败，放弃本段：%s", exc)
+        for round_index in range(TTS_ROUNDS):
+            for index, channel in enumerate(channels):
+                name = channel_name(channel, index)
+                emitted = False
+                try:
+                    async for pcm in self._stream_channel(channel, name, text, voice):
+                        emitted = True
+                        yield pcm
                     return
-                logger.warning(
-                    "方言 TTS 合成失败（第 %d/%d 次）：%s: %s",
-                    attempt + 1,
-                    TTS_RETRIES,
-                    type(exc).__name__,
-                    exc,
-                )
-                await asyncio.sleep(0.4 * (attempt + 1))
-            finally:
-                if ws is not None:
-                    try:
-                        await ws.close()
-                    except Exception:
-                        pass
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    last_error = exc
+                    if emitted:
+                        # 已经推过音频，换通道会重复播报，这一段直接放弃
+                        logger.warning("TTS 通道 %s 中途失败，放弃本段：%s", name, exc)
+                        return
+                    logger.warning(
+                        "TTS 通道 %s 合成失败（第 %d/%d 圈）：%s: %s",
+                        name,
+                        round_index + 1,
+                        TTS_ROUNDS,
+                        type(exc).__name__,
+                        exc,
+                    )
         raise RuntimeError(
-            f"方言 TTS 合成失败: {type(last_error).__name__}: {last_error}"
+            f"TTS 全部通道失败: {type(last_error).__name__}: {last_error}"
         )
+
+    async def _stream_channel(self, channel: dict, name: str, text: str, voice: str | None):
+        url = str(channel.get("url") or "")
+        proto = str(channel.get("proto") or "binary").strip().lower()
+        out_rate = int(Config.TELECOM_TTS_SAMPLE_RATE)
+        in_rate = int(channel.get("sample_rate") or out_rate)
+        resampler = _Resampler(in_rate, out_rate) if in_rate != out_rate else None
+        headers = {
+            "Content-Type": "application/json",
+            "Device-Uuid": self._device_uuid,
+            "Authorization": f"Bearer {channel.get('key') or Config.TELEAI_API_KEY}",
+        }
+        # 0.5 秒握手：实测正常握手 0.16~0.30 秒，挂住时多等只会白等，
+        # 直接换下一条通道比在同一条上重试快得多
+        ws = await connect_ws(url, headers, open_timeout=Config.TTS_CHANNEL_TIMEOUT)
+        emitted = 0
+        try:
+            if proto == "json":
+                payload = {
+                    "req_id": uuid.uuid4().hex,
+                    "text": text,
+                    "audio": {"format": "pcm", "sample_rate": in_rate},
+                }
+                # 只有 4.0 那套音色表认 voice，其它接入点带上直接报参数错误
+                if channel.get("voice") and voice:
+                    payload["voice"] = voice
+                await ws.send(json.dumps(payload, ensure_ascii=False))
+                async for pcm in self._read_json(ws, name, resampler):
+                    emitted += len(pcm)
+                    yield pcm
+            else:
+                request = {
+                    "req_id": uuid.uuid4().hex,
+                    "event": "request-oneshot",
+                    "text": text,
+                    "voice": voice or Config.TELEAI_TTS_VOICE,
+                    "audio": {"format": "pcm", "sample_rate": out_rate},
+                    "speech": {
+                        "speed": Config.TELECOM_TTS_SPEECH_RATE,
+                        "volume": Config.TELECOM_TTS_VOLUME,
+                        "pitch": 0,
+                    },
+                }
+                await ws.send(json.dumps(request, ensure_ascii=False))
+                async for pcm in self._read_binary(ws, name):
+                    emitted += len(pcm)
+                    yield pcm
+        finally:
+            try:
+                await ws.close()
+            except Exception:
+                pass
+        if not emitted:
+            # 连上了却一个字没合成出来（实测超多方言偶发 0 字节），当失败换下一条
+            raise RuntimeError(f"{name} 没有返回音频")
+
+    async def _read_binary(self, ws, name: str):
+        while True:
+            raw = await asyncio.wait_for(ws.recv(), timeout=RECV_TIMEOUT)
+            if isinstance(raw, str):
+                message = json.loads(raw)
+                code = message.get("code")
+                if code not in (10000, 101, None):
+                    raise RuntimeError(
+                        f"{name} 错误 code={code} message={message.get('message')}"
+                    )
+                continue
+            msg_type, payload = _parse_frame(raw)
+            if msg_type == MSG_STREAM:
+                if payload:
+                    yield payload
+            elif msg_type == MSG_SESSION_END:
+                try:
+                    message = json.loads(payload.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    return
+                code = message.get("code")
+                if code not in (10000, 101, None):
+                    raise RuntimeError(
+                        f"{name} 错误 code={code} message={message.get('message')}"
+                    )
+                return
+        return
+
+    async def _read_json(self, ws, name: str, resampler: _Resampler | None):
+        while True:
+            raw = await asyncio.wait_for(ws.recv(), timeout=RECV_TIMEOUT)
+            if isinstance(raw, bytes):
+                continue
+            try:
+                message = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            code = message.get("code")
+            if code not in (10000, 101, None):
+                raise RuntimeError(
+                    f"{name} 错误 code={code} message={message.get('message')}"
+                )
+            result = message.get("result") or {}
+            chunk = result.get("audio")
+            if chunk:
+                pcm = base64.b64decode(chunk)
+                if resampler is not None:
+                    pcm = resampler.push(pcm)
+                if pcm:
+                    yield pcm
+            if result.get("is_end") or message.get("is_end"):
+                return
+        return
 
     async def close(self):
         """没有常驻连接，预留空实现以对齐 TelecomTtsClient 接口。"""

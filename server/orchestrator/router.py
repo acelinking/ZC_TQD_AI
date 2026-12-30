@@ -3,8 +3,9 @@
 判定顺序（越靠前越便宜）：
 1. 只有一个技能命中词表 —— 直接走，零额外延迟；
 2. 正在追问且这句很短 —— 归当前技能，不劳模型；
-3. 其余交给模型分类：多技能同时命中时消歧，什么都没命中时判断是不是问答；
-4. 模型也不确定且确实有多个技能都像 —— 先追问一句，不猜。
+3. 命中接续词（确认/取消/订单/车型/序号）—— 归对应技能，零额外延迟；
+4. 其余交给模型分类：多技能同时命中时消歧，什么都没命中时判断是不是问答；
+5. 模型也不确定且确实有多个技能都像 —— 先追问一句，不猜。
 """
 
 import asyncio
@@ -46,6 +47,16 @@ def _hits(core: str) -> list[str]:
     return [name for name, skill in all_skills() if any(w in core for w in skill.triggers)]
 
 
+def _follow_hits(core: str) -> list[str]:
+    """命中接续词的技能：这类话是接着上一件事说的，不必再问模型。"""
+
+    return [
+        name
+        for name, skill in all_skills()
+        if any(w in core for w in getattr(skill, "follow_up_hints", ()))
+    ]
+
+
 def _brief() -> str:
     return "\n".join(
         f"- {skill.name}（{skill.label}）：{skill.description}"
@@ -72,7 +83,7 @@ async def _classify(text: str, sticky: str) -> tuple[str, float]:
                     {"role": "user", "content": text},
                 ]
             ),
-            Config.SKILL_ROUTE_TIMEOUT,
+            Config.ROUTE_TIMEOUT,
         )
     except Exception:
         logger.info("路由分类失败或超时：%s", text[:20])
@@ -99,10 +110,6 @@ async def _classify(text: str, sticky: str) -> tuple[str, float]:
 async def pick(text: str, sticky: str = "") -> RouteDecision:
     """返回这一句该交给哪个技能；sticky 是正在等用户补充的技能名。"""
 
-    if not Config.SKILL_ROUTE:
-        skill = "qa" if Config.AGENT_MODE == "llm" else "taxi"
-        return RouteDecision(skill, 1.0, "fallback")
-
     core = (text or "").replace(" ", "")
     hits = _hits(core)
 
@@ -110,6 +117,13 @@ async def pick(text: str, sticky: str = "") -> RouteDecision:
         return RouteDecision(hits[0], 0.9, "rule")
     if not hits and sticky and len(core) <= ANSWER_CHARS:
         return RouteDecision(sticky, 0.9, "rule")
+
+    # 接续词（确认/取消/订单/车型/序号）几乎总属于对应的那个技能。
+    # 这类短指令是语音交互里最讲究响应速度的，不能为了路由多等一次模型。
+    if not hits:
+        follows = _follow_hits(core)
+        if len(follows) == 1:
+            return RouteDecision(follows[0], 0.85, "rule")
 
     name, confidence = await _classify(text, sticky)
     if name and confidence >= CONFIDENT_MIN:

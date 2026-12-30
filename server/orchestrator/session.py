@@ -7,7 +7,7 @@ import logging
 from typing import AsyncIterator
 
 from config import Config
-from skills import NotUnderstood, SkillState, all_skills, get as get_skill
+from skills import NotUnderstood, SkillState, all_skills, get as get_skill, supports
 
 from . import context, router
 
@@ -15,6 +15,8 @@ logger = logging.getLogger(__name__)
 
 # session_id -> 当前技能名。切技能只改这里，各技能自己的上下文按需保留
 _active: dict[str, str] = {}
+# conversation_id -> 技能名：长任务事件由开这个对话的技能负责收
+_conversation_owner: dict[str, str] = {}
 
 
 def _state(session_id: str) -> SkillState | None:
@@ -22,6 +24,19 @@ def _state(session_id: str) -> SkillState | None:
     if not name:
         return None
     return get_skill(name).state(context.get(session_id))
+
+
+def _skill_with(capability: str, prefer: str = ""):
+    """挑一个实现了该可选能力的技能；优先当前会话正在用的那个。"""
+
+    if prefer:
+        candidate = get_skill(prefer)
+        if supports(candidate, capability):
+            return candidate
+    for _, skill in all_skills():
+        if supports(skill, capability):
+            return skill
+    return None
 
 
 async def reply(
@@ -68,15 +83,38 @@ def awaiting_input(session_id: str) -> bool:
 
 
 async def speculate(text: str, device_id: str, session_id: str):
-    return await get_skill("taxi").speculate(text, context.get(session_id, device_id))
+    skill = _skill_with("speculate", prefer=_active.get(session_id, ""))
+    if skill is None:
+        return None
+    return await skill.speculate(text, context.get(session_id, device_id))
 
 
 def conversation_id_of(session_id: str) -> str:
-    return get_skill("taxi").conversation_id(context.get(session_id))
+    for name, skill in all_skills():
+        if not supports(skill, "conversation_id"):
+            continue
+        value = skill.conversation_id(context.get(session_id))
+        if value:
+            _conversation_owner[value] = name
+            return value
+    return ""
+
+
+async def _no_events():
+    """没有技能提供事件流时返回空迭代，调用方不必区别对待。"""
+
+    if False:
+        yield None
 
 
 def subscribe_events(conversation_id: str, device_id: str, since: int = 0):
-    return get_skill("taxi").events(conversation_id, device_id, since)
+    owner = _conversation_owner.get(conversation_id, "")
+    skill = get_skill(owner) if owner else None
+    if skill is None or not supports(skill, "events"):
+        skill = _skill_with("events")
+    if skill is None:
+        return _no_events()
+    return skill.events(conversation_id, device_id, since)
 
 
 def reset(session_id: str):

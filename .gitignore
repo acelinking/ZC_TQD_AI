@@ -22,7 +22,9 @@ build-qemu/
 __pycache__/
 *.log
 *.err
-server/gateway*
+server/gateway*.log
+server/gateway.log.*
+server/gateway.err
 server/.env.bak_url
 # 声纹模型 27MB 与名册（含用户声纹特征）不入库
 server/models/

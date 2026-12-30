@@ -67,12 +67,27 @@ class SkillState:
 
 
 class Skill(Protocol):
-    """一个应用场景。新增技能只要实现这三件事。"""
+    """一个应用场景。新增技能只要实现这三件事。
+
+    契约分两层：
+    - 必选：reply / state / reset
+    - 可选能力：speculate（终稿前预解析）、conversation_id、events（长任务事件流）。
+      编排层用 supports() 探测，没有就跳过，不会因为缺能力报错。
+
+    技能跑在独立进程里时，这套契约对应一组 HTTP 端点，实现方照这个形状返回即可：
+    - POST /turn      {text, device_id, session_id, intent_fp} -> {"speech": "..."}
+    - GET  /state     ?session_id=                            -> {"stage", "awaiting_input", "order_id", "status"}
+    - POST /reset     {session_id}                            -> {}
+    - POST /speculate {text, device_id, session_id}           -> {"intent_fp": "..."}
+    - GET  /events    ?conversation_id=&device_id=&since=      -> SSE，每行一个事件对象
+    打车技能（agent/didi.py）就是按这个形状走的 HTTP 客户端。
+    """
 
     name: str
     label: str                                  # 中文名，追问"你是要打车还是寄快递"时用
     description: str                            # 一句话说明，拼进路由分类的提示词
     triggers: tuple[str, ...]                   # 规则快路由用的词表
+    follow_up_hints: tuple[str, ...]            # 接续词：命中即认为在继续本技能
 
     def reply(
         self, text: str, ctx: SkillContext, intent_fp: str = ""
@@ -84,3 +99,9 @@ class Skill(Protocol):
 
     def reset(self, ctx: SkillContext) -> None:
         """丢弃本技能的上下文（用户换了话题，或连续没听懂）。"""
+
+
+def supports(skill, capability: str) -> bool:
+    """技能是否实现了某个可选能力（speculate / conversation_id / events）。"""
+
+    return callable(getattr(skill, capability, None))

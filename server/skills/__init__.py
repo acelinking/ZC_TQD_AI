@@ -1,6 +1,6 @@
 """技能注册表：新场景在这里挂一次，编排层即可路由。"""
 
-from .base import NotUnderstood, SkillContext, SkillState, WatchSpec
+from .base import NotUnderstood, SkillContext, SkillState, WatchSpec, supports
 from .qa import KnowledgeSkill
 from .taxi import TaxiSkill
 
@@ -22,4 +22,5 @@ __all__ = [
     "WatchSpec",
     "get",
     "all_skills",
+    "supports",
 ]

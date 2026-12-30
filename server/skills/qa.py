@@ -10,6 +10,7 @@ class KnowledgeSkill:
     label = "问答"
     description = "一次问答能答完的问题：知识、闲聊、时间、天气等查询"
     triggers = ()  # 路由兜底用，不靠关键词命中
+    follow_up_hints = ()  # 一问一答，没有"接着上一句说"的接续词
 
     async def reply(self, text: str, ctx: SkillContext, intent_fp: str = ""):
         async for piece in llm.stream_reply(ctx.session_id, text):

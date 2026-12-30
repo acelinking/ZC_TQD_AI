@@ -30,6 +30,8 @@ CHUNK_BYTES = SAMPLE_RATE * 2 * CHUNK_MS // 1000
 # 句末先等一小会儿：段落级结果（smart_text，翻成普通话的版本）往往紧随
 # speech_end 到达，等它到了就用普通话送下游，等不到再用句级文本。
 SMART_GRACE_SECONDS = 1.5
+# 连上之后等 ready 回执的上限：超时说明这条通道不可用，交给通道池换下一条
+READY_TIMEOUT = 1.0
 
 
 def _frame(msg_type: int, payload: bytes, sequence: int, serialization: int) -> bytes:
@@ -62,11 +64,24 @@ def _overlap(a: str, b: str) -> float:
 class StreamAsrSession:
     """一路设备对应一路方言识别会话，接口与 TelecomAsrSession 一致。"""
 
-    def __init__(self, on_partial, on_sentence, on_end, device_uuid: str = ""):
+    def __init__(
+        self,
+        on_partial,
+        on_sentence,
+        on_end,
+        device_uuid: str = "",
+        url: str = "",
+        key: str = "",
+        open_timeout: float = 0.0,
+    ):
         self._on_partial = on_partial
         self._on_sentence = on_sentence
         self._on_end = on_end
         self._device_uuid = device_uuid or "xiaozhi-gateway"
+        # 通道池按条传接入点与 Key；留空回落到 .env 的 TELEAI_ASR_URL / TELEAI_API_KEY
+        self._url = url
+        self._key = key
+        self._open_timeout = open_timeout or Config.ASR_CHANNEL_TIMEOUT
         self._ws = None
         self._pcm = bytearray()
         self._sender_task: asyncio.Task | None = None
@@ -128,20 +143,19 @@ class StreamAsrSession:
 
     # ---------- 内部实现 ----------
     async def _start(self):
+        url = self._url or Config.TELEAI_ASR_URL
         headers = {
             "Content-Type": "application/json",
             "Device-Uuid": self._device_uuid,
-            "Authorization": f"Bearer {Config.TELEAI_API_KEY}",
+            "Authorization": f"Bearer {self._key or Config.TELEAI_API_KEY}",
         }
         try:
-            # 握手超时从 5 秒放宽到 8 秒：上游偶发挂住时，5 秒一超时就会不停
-            # 换连接重试，反而把本来能建成的连接砍掉（实测连续 4 次 5 秒超时）。
-            self._ws = await connect_ws(
-                Config.TELEAI_ASR_URL, headers, open_timeout=8.0
-            )
+            # 通道池里每条通道只等 ASR_CHANNEL_TIMEOUT（默认 0.9 秒）：建不起来
+            # 就由上层换下一条通道，比在同一条上死等 5~8 秒快得多
+            self._ws = await connect_ws(url, headers, open_timeout=self._open_timeout)
         except Exception as exc:
             raise RuntimeError(
-                f"方言 ASR 连接失败: {type(exc).__name__}: {exc}"
+                f"方言 ASR 连接失败（{url}）: {type(exc).__name__}: {exc}"
             ) from exc
 
         payload = {
@@ -168,9 +182,20 @@ class StreamAsrSession:
         self._receiver_task = asyncio.create_task(self._recv_loop())
         self._sender_task = asyncio.create_task(self._send_loop())
         try:
-            await asyncio.wait_for(self._ready.wait(), timeout=8)
+            await asyncio.wait_for(self._ready.wait(), timeout=READY_TIMEOUT)
         except asyncio.TimeoutError as exc:
-            raise RuntimeError("方言 ASR 8 秒内未就绪") from exc
+            # 连上了却一直不给 ready：就地关掉，别把连接留给下一条通道占配额
+            self._closing = True
+            for task in (self._receiver_task, self._sender_task):
+                if task is not None and not task.done():
+                    task.cancel()
+            if self._ws is not None:
+                try:
+                    await self._ws.close()
+                except Exception:
+                    pass
+                self._ws = None
+            raise RuntimeError(f"方言 ASR {READY_TIMEOUT} 秒内未就绪") from exc
 
     async def _send_loop(self):
         """按 100ms 一帧把上行的 PCM 发出去。

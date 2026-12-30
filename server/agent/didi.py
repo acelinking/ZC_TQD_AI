@@ -40,6 +40,22 @@ class NotUnderstood(RuntimeError):
     """
 
 
+class EstimateExpired(RuntimeError):
+    """预估结果已过期（-32021）。
+
+    不是"没听懂"：同一句话重送一次，滴滴会按当前价格重新预估。
+    当成没听懂去重问上一句，会把已经确认好的起终点整段拖回起点。
+    """
+
+
+class AgentError(RuntimeError):
+    """滴滴返回了业务错误（不是没听懂），message 可以直接播给用户。"""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
+
+
 # 车型列表播报上限：7 档全念实测 126 字 / 24 秒，用户光听报价就要等半分钟，
 # 真正想听的价格还被排在后半段。只念前 5 档，其余用一句提示带过。
 CAR_MODELS = (
@@ -54,23 +70,27 @@ CAR_TAIL_HINTS = ("请说你要哪种车", "请问你要哪种车", "想选哪�
 
 
 def _trim_models(line: str) -> str:
-    """车型报价只保留前几档，避免一次播报二十多秒。"""
-    if "车型" not in line:
-        return line
+    """车型报价只保留前几档，避免一次播报二十多秒。
+
+    判据是"车型名超过上限且有价格"，不再找"车型"这两个字：整行式报价
+    （"惊喜特价，10 元 特惠快车，15 元…"）里根本没有"车型"，旧门禁会让它整段念完。
+    """
+
     hits = list(CAR_MODEL_PATTERN.finditer(line))
-    if len(hits) <= CAR_MODEL_KEEP:
+    if len(hits) <= CAR_MODEL_KEEP or "元" not in line:
         return line
     cut = hits[CAR_MODEL_KEEP].start()
     kept = line[:cut].rstrip("，,、 ")
     dropped = line[cut:]
+    # 追问句常黏在最后一档后面，截断时把它单独捡回来，否则用户听完不知道该干什么
     hint = ""
     for word in CAR_TAIL_HINTS:
         pos = dropped.find(word)
         if pos >= 0:
             hint = dropped[pos:]
             break
-    trimmed = f"{kept}，其他车型可以说车型名。{hint}"
-    logger.info("报价共 %d 档车型，只播前 %d 档：%s", len(hits), CAR_MODEL_KEEP, trimmed)
+    trimmed = f"{kept}\n{hint}" if hint else kept
+    logger.info("报价共 %d 档车型，只播前 %d 档：%s", len(hits), CAR_MODEL_KEEP, kept)
     return trimmed
 
 
@@ -80,14 +100,13 @@ def _trim_model_lines(lines: list[str]) -> list[str]:
     if len(picked) <= CAR_MODEL_KEEP:
         return lines
     keep = set(picked[:CAR_MODEL_KEEP])
-    last_kept = picked[CAR_MODEL_KEEP - 1]
+    # 超出上限的档位直接丢掉，不再补"其他车型可以说车型名。"：
+    # 原文本来就带"您选哪种车？"，两句意思重复，白白多念一秒半。
     out: list[str] = []
     for i, line in enumerate(lines):
         if i in picked and i not in keep:
             continue
         out.append(line)
-        if i == last_kept:
-            out.append("其他车型可以说车型名。")
     logger.info("报价共 %d 档车型（每档一行），只播前 %d 档", len(picked), CAR_MODEL_KEEP)
     return out
 
@@ -147,6 +166,28 @@ async def _post(
     return response.json()
 
 
+def _fuse_model_price(line: str) -> str:
+    """车型和它的价格必须连在一起念，档与档之间用逗号断开。
+
+    原来的输出是"惊喜特价，10 元 特惠快车，15 元"：名字和价格中间那一刀会让
+    TTS 停顿，用户听到"惊喜特价"（停）"10 元"，分不清价格属于哪一档；
+    档与档之间反而只是换行，念出来没有停顿。这里统一成
+    "惊喜特价10 元，特惠快车15 元，券后约 12 元，……"。
+    """
+
+    text = (line or "").strip()
+    match = CAR_MODEL_PATTERN.match(text)
+    if match is None or "元" not in text:
+        return line
+    rest = text[match.end() :].lstrip("，,、：: ").strip()
+    if not rest:
+        return line
+    fused = f"{match.group(0)}{rest}"
+    if not fused.endswith(("，", "。", "！", "？", "；")):
+        fused += "，"
+    return fused
+
+
 def _clean(answer: str) -> str:
     """把终端风格的 answer 转成适合朗读的文本。"""
     lines: list[str] = []
@@ -160,15 +201,59 @@ def _clean(answer: str) -> str:
         line = _CATEGORY_CODE.sub("", line)
         item = _ITEM_LINE.match(line)
         if item:
-            # "1. 特惠快车 约 18 元" -> "特惠快车，18 元"
-            lines.append(f"{item.group('name').strip()}，{item.group('rest').strip()}")
+            # "1. 特惠快车 约 18 元" -> "特惠快车18 元"（名字和价格不分开）
+            lines.append(f"{item.group('name').strip()}{item.group('rest').strip()}")
             continue
         line = line.replace("（可输入序号、车型名称，或用任何说法描述你的偏好）", "")
         line = line.replace("请输入你的选择", "请说你要哪种车")
         if line.startswith("请选择车型"):
             continue
         lines.append(_trim_models(line))
-    return "\n".join(_trim_model_lines([line for line in lines if line]))
+    kept = _trim_model_lines([line for line in lines if line])
+    # 裁剪时可能把"价格 + 捡回来的追问"塞进同一个元素，这里先摊平再逐行处理
+    flat = [part for line in kept for part in line.splitlines() if part.strip()]
+    return "\n".join(_fuse_model_price(line) for line in flat)
+
+
+def _business_message(body: str) -> str:
+    """从 400 响应里抠一句能播报的原因，别把 JSON 念给用户。"""
+
+    try:
+        payload = json.loads(body)
+    except Exception:
+        payload = {}
+    message = str(payload.get("message") or "").strip()
+    message = re.sub(r"\s*\(code=[^)]*\)", "", message).strip("。 ")
+    lowered = message.lower()
+    # 上游配额/限流是英文技术话术，不能直接念给用户听
+    if "rate limit" in lowered or "quota" in lowered:
+        return "地图服务暂时不可用，请稍后再试"
+    return message or "叫车服务出错了"
+
+
+async def _ask_once(text: str, user: str, session_id: str, intent_fp: str) -> dict:
+    """发一次请求，把 400 按业务码分成三类抛出去。"""
+
+    conversation_id = _conversations.get(session_id, "")
+    try:
+        try:
+            return await _post(text, user, conversation_id, intent_fp)
+        except LookupError:
+            _conversations.pop(session_id, None)
+            return await _post(text, user, "", intent_fp)
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code
+        body = exc.response.text[:300]
+        logger.error("滴滴智能体返回 %s: %s", status, body)
+        if status != 400:
+            raise AgentError(FAIL_REPLY) from exc
+        # 业务码分流：只有"未能识别操作意图"才是没听懂，其余的要把原因播给用户，
+        # 不能一律重问上一句——预估过期重问发单，用户重复说也没用。
+        if "-32021" in body or ("预估" in body and "过期" in body):
+            raise EstimateExpired("预估结果已过期") from exc
+        if "未能识别" in body:
+            raise NotUnderstood("智能体未能识别操作意图") from exc
+        raise AgentError(f"叫车服务出错：{_business_message(body)}") from exc
 
 
 async def ask(text: str, device_id: str, session_id: str, intent_fp: str = "") -> str:
@@ -178,20 +263,21 @@ async def ask(text: str, device_id: str, session_id: str, intent_fp: str = "") -
         return Config.MOCK_AGENT_REPLY
 
     user = device_id or "device"
-    conversation_id = _conversations.get(session_id, "")
     try:
         try:
-            data = await _post(text, user, conversation_id, intent_fp)
-        except LookupError:
-            _conversations.pop(session_id, None)
-            data = await _post(text, user, "", intent_fp)
-    except httpx.HTTPStatusError as exc:
-        status = exc.response.status_code
-        logger.error("滴滴智能体返回 %s: %s", status, exc.response.text[:300])
-        # 400 = 没听懂这句话。重问哪一句由网关按流程状态决定，这里只上报事实
-        if status == 400:
-            raise NotUnderstood("智能体未能识别操作意图") from exc
-        return FAIL_REPLY
+            data = await _ask_once(text, user, session_id, intent_fp)
+        except EstimateExpired:
+            # 预估过期：同一句话再送一次，滴滴会按当前价格重新预估后再回答
+            logger.info("预估结果已过期，重送一次让滴滴重新预估")
+            data = await _ask_once(text, user, session_id, intent_fp)
+    except EstimateExpired as exc:
+        logger.error("重送后仍然报预估过期")
+        raise AgentError("价格信息过期了，麻烦您再说一次发车单") from exc
+    except AgentError:
+        raise
+    except NotUnderstood:
+        # 没听懂要交给网关决定重问哪一句，不能在这里被当成调用失败吞掉
+        raise
     except Exception:
         logger.exception("滴滴智能体调用失败")
         return FAIL_REPLY

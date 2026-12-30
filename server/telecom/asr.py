@@ -40,11 +40,25 @@ def stats_text() -> str:
 class TelecomAsrSession:
     """一路设备对应一路星辰超多方言实时 ASR。"""
 
-    def __init__(self, on_partial, on_sentence, on_end, device_uuid: str = ""):
+    def __init__(
+        self,
+        on_partial,
+        on_sentence,
+        on_end,
+        device_uuid: str = "",
+        url: str = "",
+        key: str = "",
+        open_timeout: float = 0.9,
+    ):
         self._on_partial = on_partial
         self._on_sentence = on_sentence
         self._on_end = on_end
         self._device_uuid = device_uuid
+        # 通道池会给每条通道单独传接入点与 Key；留空则回落到 .env 里的
+        # TELECOM_WS_BASE / TELECOM_ASR_PATH + 签名鉴权（老的单通道形态）
+        self._url = url
+        self._key = key
+        self._open_timeout = open_timeout
         self._ws = None
         self._pcm = bytearray()
         self._sender_task: asyncio.Task | None = None
@@ -71,15 +85,24 @@ class TelecomAsrSession:
         self._started = True
 
     async def _start(self):
-        url, sign_path = resolve_url(Config.TELECOM_WS_BASE, Config.TELECOM_ASR_PATH)
-        headers = build_auth_headers(
-            "GET", sign_path, device_uuid=self._device_uuid
-        )
+        if self._url:
+            url = self._url
+            headers = {
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {self._key or Config.TELEAI_API_KEY}",
+            }
+            if self._device_uuid:
+                headers["Device-Uuid"] = self._device_uuid
+        else:
+            url, sign_path = resolve_url(Config.TELECOM_WS_BASE, Config.TELECOM_ASR_PATH)
+            headers = build_auth_headers(
+                "GET", sign_path, device_uuid=self._device_uuid
+            )
         try:
-            # 握手实测 0.16~0.30 秒（30 次探测），偶发挂住时等到 5 秒才失败，
-            # 这段时间用户已经开口，整句都和识别通道重建撞在一起。
-            # 收紧到 2 秒：真挂住就快速换连接重试，重试实测 0.5 秒内成功。
-            self._ws = await connect_ws(url, headers, open_timeout=2.0)
+            # 握手实测 0.16~0.30 秒：真挂住时 2 秒全在干等，用户开口时通道还没建好。
+            # 收到 0.9 秒，失败就立刻换连接重试，配合上层 6 次重试 + 抖动，
+            # 上游抖动时恢复时间从 12 秒压到 4 秒左右。
+            self._ws = await connect_ws(url, headers, open_timeout=self._open_timeout)
         except InvalidStatus as exc:
             raise RuntimeError(
                 f"星辰 ASR 握手被拒绝: HTTP {exc.response.status_code}"

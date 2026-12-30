@@ -24,6 +24,23 @@ def _json_env(name: str, default: dict) -> dict:
     return value
 
 
+def _json_list(name: str, default: list) -> list:
+    """解析通道池配置：JSON 数组，每项必须带 url（为空视为无效项）。"""
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        logger.warning("%s 不是合法 JSON，已忽略：%r", name, raw)
+        return default
+    if not isinstance(value, list):
+        logger.warning("%s 必须是 JSON 数组，已忽略", name)
+        return default
+    channels = [item for item in value if isinstance(item, dict) and item.get("url")]
+    return channels or default
+
+
 def _int(name: str, default: int) -> int:
     try:
         return int(os.getenv(name, str(default)))
@@ -92,6 +109,35 @@ class Config:
     # 默认普通话音色；识别到用户说方言时由 telecom.dialect 换成对应方言音色
     TELEAI_TTS_VOICE = os.getenv("TELEAI_TTS_VOICE", "xingyue")
 
+    # ---------- 语音通道池：主通道 → 备1 → 备2，握手失败立刻切下一条 ----------
+    # 每条通道字段：name 显示名 / url 接入点 / key / proto / sample_rate / voice
+    #   proto=binary：专属二进制帧（4.0 的 llm-asr、llm-tts）
+    #   proto=json  ：JSON 文本协议（asr 的 rec_status、tts 的 result.audio）
+    #   sample_rate：该通道实际输出的采样率，与设备输出不同则网关内重采样
+    #   voice      ：该通道是否支持 voice 音色参数（不支持的带上会直接报参数错误）
+    _DEFAULT_ASR_CHANNEL = (
+        {"name": "4.0", "url": TELEAI_ASR_URL, "key": TELEAI_API_KEY, "proto": "binary"}
+        if VOICE_PROVIDER == "stream"
+        else {"name": "telecom", "url": "", "key": "", "proto": "json"}
+    )
+    ASR_CHANNELS = _json_list("ASR_CHANNELS", [_DEFAULT_ASR_CHANNEL])
+    TTS_CHANNELS = _json_list(
+        "TTS_CHANNELS",
+        [
+            {
+                "name": "4.0",
+                "url": TELEAI_TTS_URL,
+                "key": TELEAI_API_KEY,
+                "proto": "binary",
+                "sample_rate": TELECOM_TTS_SAMPLE_RATE,
+                "voice": True,
+            }
+        ],
+    )
+    # 单条通道的握手超时：0.5 秒建不起来就立刻换下一条，而不是干等
+    TTS_CHANNEL_TIMEOUT = _float("TTS_CHANNEL_TIMEOUT", 0.5)
+    ASR_CHANNEL_TIMEOUT = _float("ASR_CHANNEL_TIMEOUT", 0.9)
+
     # 滴滴打车智能体：POST JSON，返回文本
     AGENT_URL = os.getenv("AGENT_URL", "http://127.0.0.1:8100/v1/chat-messages")
     AGENT_TOKEN = os.getenv("AGENT_TOKEN", "")
@@ -118,11 +164,8 @@ class Config:
     # 智能体后端：llm 表示在线对话模型，http 表示自定义 HTTP 接口
     AGENT_MODE = os.getenv("AGENT_MODE", "llm")
 
-    # 技能路由：关闭时保持单技能行为（llm 模式整体走问答，其余走打车）；
-    # 打开后词表优先，未命中的说法交给模型分类
-    SKILL_ROUTE = _bool("SKILL_ROUTE", False)
     # 路由分类最多等多久（秒）：超时按词表/问答兜底，不能让用户干等
-    SKILL_ROUTE_TIMEOUT = _float("SKILL_ROUTE_TIMEOUT", 1.2)
+    ROUTE_TIMEOUT = _float("ROUTE_TIMEOUT", 1.2)
 
     # 在线聊天模型（OpenAI 兼容接口）
     CHAT_BASE_URL = os.getenv("CHAT_BASE_URL", "https://api.tokenplus.cn/v1")
