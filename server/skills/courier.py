@@ -35,6 +35,12 @@ _TERMINAL_WORDS = ("已完成", "已取消", "已关闭", "已撤单", "已退�
 _CANCEL_WORDS = ("取消", "不下了", "不用了", "算了", "别下了", "不要了")
 _QUERY_WORDS = ("订单", "到哪", "进度", "骑手", "配送员", "查一下", "查询")
 _RESTART_WORDS = ("重新来", "重来", "重新下单", "再叫一单", "换一单")
+# 用户纠正"我不是叫车，是跑腿"：这句话要重开跑腿流程，不能当地址去搜
+_RESTART_HINTS = ("不是叫车", "不是打车", "是跑腿不是", "用的是跑腿", "我要跑腿")
+
+# 确认下单：is_affirmative 只认"是/好的/可以"，"确认/确定/下单"要单独认
+_YES_WORDS = ("确认", "确定", "下单", "下吧", "没问题", "可以", "好的", "行")
+_NO_WORDS = ("取消", "不下", "算了", "不要", "别")
 
 # 配送（送东西）vs 帮帮（帮买帮排队）
 _HELP_WORDS = ("帮买", "代买", "帮排队", "帮取号", "帮我跑一趟", "帮帮忙")
@@ -79,6 +85,17 @@ def _drop(ctx: SkillContext):
 
 def _clean(text: str) -> str:
     return (text or "").strip().strip("。！？!?，,、 ").replace(" ", "")
+
+
+def _yes(text: str) -> bool:
+    """确认下单的肯定判断：先排否定，再认"确认/确定/下单"这类词。"""
+
+    core = _clean(text)
+    if not core:
+        return False
+    if core.startswith("不") or any(word in core for word in _NO_WORDS):
+        return False
+    return _affirm(core) or any(word in core for word in _YES_WORDS)
 
 
 def _money(fen: object) -> str:
@@ -144,7 +161,9 @@ class CourierSkill:
             async for piece in self._cancel(ctx, flow):
                 yield piece
             return
-        if any(word in raw for word in _RESTART_WORDS):
+        if any(word in raw for word in _RESTART_WORDS) or any(
+            hint in raw for hint in _RESTART_HINTS
+        ):
             _drop(ctx)
             flow = _flow(ctx)
             yield "好的，重新来。"
@@ -162,12 +181,12 @@ class CourierSkill:
 
         # 报价已给出：这一句只可能是确认或放弃
         if stage == "quoted":
-            if _affirm(raw) or "下单" in raw:
+            if _yes(raw) or "下单" in raw:
                 async for piece in self._create(flow):
                     yield piece
             else:
                 _drop(ctx)
-                yield "好的，这一单先不下。"
+                yield "好的，这一单先不下。需要的话再说重新下单。"
             return
 
         # 候选确认阶段：用户的回答优先按"选第几个/是/不是"解释
@@ -269,6 +288,16 @@ class CourierSkill:
         info = geo.get(ctx.device_id) if ctx.device_id else None
         near = (info.lng, info.lat) if info and info.has_coord else None
 
+        # 太长或带明显闲聊词的句子不是地址：直接追问，别拿去地图搜出一堆无关点位
+        if len(keyword) > 22 or any(
+            word in keyword for word in ("叫车", "打车", "跑腿", "为什么", "怎么", "什么")
+        ):
+            flow["stage"] = slot
+            question = f"这句没听出{label}，请直接说地方，比如小区名加几幢。"
+            flow["prompt"] = question
+            yield question
+            return
+
         if any(keyword.startswith(word) for word in _HERE_WORDS) or keyword in _HERE_WORDS:
             found = await places.reverse(info.lng, info.lat) if info and info.has_coord else None
             if found is None:
@@ -353,9 +382,9 @@ class CourierSkill:
         chosen: places.Place | None = None
         if choice and choice.isdigit() and 1 <= int(choice) <= len(candidates):
             chosen = candidates[int(choice) - 1]
-        elif _affirm(raw) and len(candidates) == 1:
+        elif _yes(raw) and len(candidates) == 1:
             chosen = candidates[0]
-        elif raw and not _affirm(raw):
+        elif raw and not _yes(raw):
             # 用户在改口：当作新的地名重新查，别把新说法当成"选第一个"
             flow["round"] = int(flow.get("round") or 0) + 1
             flow.pop("pending", None)

@@ -43,17 +43,17 @@ class Place:
 
     @property
     def label(self) -> str:
-        """播报用：名称 + 路名门牌，念起来短一点，回读时也不至于一长串。"""
+        """播报用：名称 + 路名门牌；找不到路名就只念名称，别把省市区一路念完。"""
 
         address = (self.address or "").strip()
+        if not self.name:
+            return address
         if not address:
             return self.name
         road = _road_of(address)
         if road and road not in self.name:
             return f"{self.name}，{road}"
-        if self.name and self.name in address:
-            return address
-        return f"{self.name}（{address}）" if self.name else address
+        return self.name
 
     @property
     def full(self) -> str:

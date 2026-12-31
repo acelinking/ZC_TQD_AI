@@ -31,10 +31,10 @@ def _system_prompt() -> str:
     return _DEFAULT_PROMPT
 
 
-def _build_messages(session_id: str, text: str) -> list[dict]:
+def _build_messages(session_id: str, text: str, system: str = "") -> list[dict]:
     history = _history.setdefault(session_id, [])
     return (
-        [{"role": "system", "content": _system_prompt()}]
+        [{"role": "system", "content": system or _system_prompt()}]
         + history
         + [{"role": "user", "content": text}]
     )
@@ -125,8 +125,8 @@ async def complete(messages: list[dict], temperature: float = 0.0) -> str:
     return await _complete_once(messages, temperature)
 
 
-async def stream_reply(session_id: str, text: str) -> AsyncIterator[str]:
-    messages = _build_messages(session_id, text)
+async def stream_reply(session_id: str, text: str, system: str = "") -> AsyncIterator[str]:
+    messages = _build_messages(session_id, text, system)
     collected: list[str] = []
     try:
         async for piece in _stream_once(messages):
