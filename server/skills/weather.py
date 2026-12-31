@@ -1,32 +1,24 @@
 """天气技能：腾讯位置服务 /ws/weather/v1，和地图搜索共用同一把 key。
 
 腾讯天气只认行政区划代码（adcode），不认城市名，所以先过 /ws/district/v1/search
-把"苏州"换成 320500。两件事都吃同一个 WebService key，key 开了签名校验，
-所以每次请求都要按参数名升序拼串算 sig（和 tencent_places.py 同一套规则）。
+把"苏州"换成 320500。两件事都走 capabilities.tencent，签名规则在那里统一处理。
 
 城市来源按顺序取：这句话里说的城市 → 设备定位城市 → 配置里的固定城市。
 未配置 key 时一个请求都不发，直接播一句"天气服务还没配置"。
 """
 
-import hashlib
 import logging
 import re
 
-import httpx
-
-from capabilities import geo
+from capabilities import geo, tencent
 from config import Config
 
 from .base import SkillContext
 
 logger = logging.getLogger(__name__)
 
-_BASE = "https://apis.map.qq.com"
 _WEATHER_PATH = "/ws/weather/v1"
 _DISTRICT_PATH = "/ws/district/v1/search"
-
-# 国内接口，但仍强制直连：Windows 系统代理会劫持请求
-_client = httpx.AsyncClient(timeout=3.0, trust_env=False)
 
 # "今天天气""外面气温"里的时间/方位/口头词不是城市名，拼出城市后再剔一遍
 _NOT_CITY = (
@@ -49,39 +41,10 @@ def _key() -> str:
     return Config.TENCENT_LBS_KEY.strip()
 
 
-def _sig(path: str, params: dict, sk: str) -> str:
-    raw = "&".join(f"{key}={params[key]}" for key in sorted(params))
-    return hashlib.md5(f"{path}?{raw}{sk}".encode("utf-8")).hexdigest()
-
-
 async def _call(path: str, params: dict) -> dict:
     """发一次腾讯 WebService 请求；失败返回空字典。"""
 
-    key = _key()
-    if not key:
-        return {}
-    ordered = {param: value for param, value in params.items()}
-    ordered["key"] = key
-    ordered = {name: ordered[name] for name in sorted(ordered)}
-    sk = Config.TENCENT_LBS_SK.strip()
-    if sk:
-        ordered["sig"] = _sig(path, ordered, sk)
-    try:
-        response = await _client.get(_BASE + path, params=ordered)
-        response.raise_for_status()
-        data = response.json()
-    except Exception as exc:
-        logger.warning("腾讯天气请求失败：%s（%s）", path, exc)
-        return {}
-    if not isinstance(data, dict) or data.get("status") != 0:
-        logger.warning(
-            "腾讯天气返回异常：%s status=%s %s",
-            path,
-            (data or {}).get("status"),
-            (data or {}).get("message"),
-        )
-        return {}
-    return data
+    return await tencent.get(path, params)
 
 
 def _city_in_text(text: str) -> str:

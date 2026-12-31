@@ -129,6 +129,13 @@ async def pick(text: str, sticky: str = "") -> RouteDecision:
     core = (text or "").replace(" ", "")
     hits = _hits(core)
 
+    # "快递"两个技能都沾：去取件/送件是跑腿，查物流/运单号才是快递查询
+    if "快递" in core and not any(
+        word in core for word in ("查", "单号", "运单", "到哪", "物流", "寄")
+    ):
+        if any(word in core for word in ("取", "拿", "送")):
+            return RouteDecision("courier", 0.9, "rule")
+
     if len(hits) == 1:
         return RouteDecision(hits[0], 0.9, "rule")
     if not hits and sticky:

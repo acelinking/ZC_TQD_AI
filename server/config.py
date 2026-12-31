@@ -165,9 +165,15 @@ class Config:
     # 音乐搜索：GET {base}/search?keywords=&limit=，只播歌名与歌手，不播放
     MUSIC_API_BASE = os.getenv("MUSIC_API_BASE", "")
     MUSIC_API_KEY = os.getenv("MUSIC_API_KEY", "")
-    # UU 跑腿开放平台：下单接口 POST {url}/orders
-    UU_OPEN_API_URL = os.getenv("UU_OPEN_API_URL", "")
-    UU_OPEN_API_KEY = os.getenv("UU_OPEN_API_KEY", "")
+    # UU 跑腿开放平台（V3）：appId/appSecret 在控制台「我的应用」取；
+    # openId 不是 appId，要用手机号做一次短信授权换取（tools/uupt_auth.py）
+    UUPT_APP_ID = os.getenv("UUPT_APP_ID", "")
+    UUPT_APP_SECRET = os.getenv("UUPT_APP_SECRET", "")
+    UUPT_OPEN_ID = os.getenv("UUPT_OPEN_ID", "")
+    UUPT_API_BASE = os.getenv("UUPT_API_BASE", "https://api-open.uupt.com")
+    # 订单城市与默认收件人电话：留空则在对话里追问
+    UUPT_CITY = os.getenv("UUPT_CITY", "")
+    UUPT_RECEIVER_PHONE = os.getenv("UUPT_RECEIVER_PHONE", "")
     # 顺丰快递物流查询：GET {url}/query?waybill=
     SF_EXPRESS_API_URL = os.getenv("SF_EXPRESS_API_URL", "")
     SF_EXPRESS_KEY = os.getenv("SF_EXPRESS_KEY", "")
