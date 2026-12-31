@@ -47,14 +47,30 @@ def _hits(core: str) -> list[str]:
     return [name for name, skill in all_skills() if any(w in core for w in skill.triggers)]
 
 
-def _follow_hits(core: str) -> list[str]:
-    """命中接续词的技能：这类话是接着上一件事说的，不必再问模型。"""
+def _follow_hits(core: str, only: str = "") -> list[str]:
+    """命中接续词的技能：这类话是接着上一件事说的，不必再问模型。
+
+    only 非空时只在该技能自己的接续词里找：别的技能不能靠"车站""出发"这种
+    宽泛词把正在进行的流程抢走（实测叫车确认目的地时被火车票技能接走）。
+    """
 
     return [
         name
         for name, skill in all_skills()
-        if any(w in core for w in getattr(skill, "follow_up_hints", ()))
+        if (not only or name == only)
+        and any(w in core for w in getattr(skill, "follow_up_hints", ()))
     ]
+
+
+# 流程进行中，像"回答上一句"的说法：短句，或带着地点/确认这类成分
+_ANSWER_HINTS = ("从", "去", "到", "在", "门", "口", "站", "机场", "路", "楼", "小区")
+ANSWER_MAX_CHARS = 20
+
+
+def _looks_like_answer(core: str) -> bool:
+    if len(core) <= ANSWER_MAX_CHARS:
+        return True
+    return any(word in core for word in _ANSWER_HINTS)
 
 
 def _brief() -> str:
@@ -115,13 +131,17 @@ async def pick(text: str, sticky: str = "") -> RouteDecision:
 
     if len(hits) == 1:
         return RouteDecision(hits[0], 0.9, "rule")
-    if not hits and sticky and len(core) <= ANSWER_CHARS:
-        return RouteDecision(sticky, 0.9, "rule")
+    if not hits and sticky:
+        # 流程没结束、又没命中任何别的技能触发词：这句话就是在回答当前追问。
+        # 不能因为它长了一点（"我要去的目的地是苏州火车站" 13 字）就交给模型，
+        # 模型会被"火车站"带去找火车票技能。
+        if _follow_hits(core, sticky) or _looks_like_answer(core):
+            return RouteDecision(sticky, 0.9, "rule")
 
     # 接续词（确认/取消/订单/车型/序号）几乎总属于对应的那个技能。
     # 这类短指令是语音交互里最讲究响应速度的，不能为了路由多等一次模型。
     if not hits:
-        follows = _follow_hits(core)
+        follows = _follow_hits(core, sticky) if sticky else _follow_hits(core)
         if len(follows) == 1:
             return RouteDecision(follows[0], 0.85, "rule")
 

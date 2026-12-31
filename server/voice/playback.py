@@ -333,13 +333,19 @@ class Speaker:
                 if turn != host.turn_id or playback_id != host._playback_id:
                     if kind == "audio":
                         host._frames_dropped += 1
-                    elif kind == "text":
+                    elif kind in ("text", "screen"):
                         logger.info(
                             "播报已作废（第 %s 轮 → 当前第 %s 轮），丢弃「%s」",
                             turn,
                             host.turn_id,
                             str(payload)[:20],
                         )
+                    continue
+                if kind == "screen":
+                    # 只上屏不出声：等待类占位（"起点…终点…正在查询价格…"）
+                    await self.out.send_json(
+                        xp.tts_message("sentence_start", host.session_id, payload)
+                    )
                     continue
                 if kind == "text":
                     # 新的一段：发送侧的停顿取证从零开始
@@ -447,6 +453,9 @@ class Speaker:
         host._playback_started = False
         # 播报结束，恢复推流；通道还活着就不重建
         host._asr_paused = False
+        # 播报期不上行、不出识别结果，这段静默不能算进“通道无回应”的计时：
+        # 实测连播几轮后被误判成 79 秒无回应，白重建一次还提示了用户。
+        host._asr_active_at = time.monotonic()
         logger.info(
             "播报结束，恢复推流（本段上行 %d 帧，通道%s）",
             host._speaking_frames,

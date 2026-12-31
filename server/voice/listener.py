@@ -315,6 +315,7 @@ class Listener:
         if (
             host.listening
             and not host.speaking
+            and not host._asr_paused
             and host.asr is not None
             and (host._vad_speaking or host._utterance_has_speech)
             and now - host._asr_active_at > ASR_IDLE_REBUILD_SECONDS

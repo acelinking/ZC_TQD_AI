@@ -15,7 +15,9 @@ class TrainSkill:
     label = "火车票"
     description = "火车票、高铁票、动车：引导去 12306 购买，不查实时车次与余票"
     triggers = ("火车票", "高铁票", "动车", "12306", "余票")
-    follow_up_hints = ("车站", "出发", "几号", "哪天", "硬座", "卧铺")
+    # 只留真正属于"火车票"的追问词："车站""出发"太宽泛，
+    # 用户说"我要去苏州火车站"会被当成买票追问，把叫车流程抢走
+    follow_up_hints = ("几号", "哪天", "硬座", "卧铺")
 
     async def reply(self, text: str, ctx: SkillContext, intent_fp: str = ""):
         yield "买火车票要去 12306 上买。"

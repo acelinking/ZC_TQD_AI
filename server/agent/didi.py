@@ -190,19 +190,40 @@ def _fuse_model_price(line: str) -> str:
 
 def _clean(answer: str) -> str:
     """把终端风格的 answer 转成适合朗读的文本。"""
+
+    # 有编号行就用编号行（车型和价格已合在一起、品类代码也去掉了）；
+    # 同一份报价里 "- " 列表与编号行并存时，两份都念会重复念第一档
+    has_numbered = any(
+        _ITEM_LINE.match(_STAGE_PREFIX.sub("", raw.strip()))
+        for raw in answer.splitlines()
+        if raw.strip()
+    )
     lines: list[str] = []
     for raw in answer.splitlines():
         line = _STAGE_PREFIX.sub("", raw.strip())
-        if not line or line.startswith("- "):
+        if not line:
             continue
+        if line.startswith("- "):
+            if has_numbered:
+                continue
+            # 改终点重新报价这条路，answer 里只有 "- " 列表、没有编号行；
+            # 以前整行丢掉，结果车型和价格一个字都没念出去。剥掉前缀继续清洗。
+            line = line[2:].strip()
+            if not line:
+                continue
         if "预估流程ID" in line:
             continue
+        if "车型与预估价" in line and len(line) <= 10:
+            # 小标题，念出来只会和"正在查询价格"叠在一起
+            continue
+        # 占位语已经单独上屏，报价紧随其后，这句不用再念一遍
+        line = line.replace("，正在查询价格", "。").replace("正在查询价格", "")
         line = _COORD.sub("", line)
         line = _CATEGORY_CODE.sub("", line)
         item = _ITEM_LINE.match(line)
         if item:
-            # "1. 特惠快车 约 18 元" -> "特惠快车18 元"（名字和价格不分开）
-            lines.append(f"{item.group('name').strip()}{item.group('rest').strip()}")
+            # "1. 特惠快车 约 18 元" -> "特惠快车约 18 元"（名字和价格不分开）
+            lines.append(f"{item.group('name').strip()}约 {item.group('rest').strip()}")
             continue
         line = line.replace("（可输入序号、车型名称，或用任何说法描述你的偏好）", "")
         line = line.replace("请输入你的选择", "请说你要哪种车")
@@ -212,6 +233,12 @@ def _clean(answer: str) -> str:
     kept = _trim_model_lines([line for line in lines if line])
     # 裁剪时可能把"价格 + 捡回来的追问"塞进同一个元素，这里先摊平再逐行处理
     flat = [part for line in kept for part in line.splitlines() if part.strip()]
+    # "您要坐哪种车？"和"您选哪种车？"是同一句追问，报价前后各出现一次，
+    # 只留最后一句，别念两遍
+    car_lines = [index for index, text in enumerate(flat) if "哪种车" in text]
+    if len(car_lines) > 1:
+        drop = set(car_lines[:-1])
+        flat = [text for index, text in enumerate(flat) if index not in drop]
     return "\n".join(_fuse_model_price(line) for line in flat)
 
 

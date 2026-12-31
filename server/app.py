@@ -141,6 +141,9 @@ IDLE_END_ORDER_SECONDS = 900.0
 ORDER_WATCH_MAX_SECONDS = 900.0
 # 司机迟迟不接单时，每隔这么久问一次"要继续等吗"（用户要求 2 分钟一次）
 ORDER_SILENT_REMIND_SECONDS = 120.0
+# 订单在途期间，每隔这么久把状态刷到屏幕上（只上屏不播报）。
+# 设备一回待命就会清空字幕，用户看不出这单还在等还是已经停了。
+ORDER_SCREEN_REFRESH_SECONDS = 45.0
 # 定时检查间隔（秒）：提醒与盯单上限都靠它驱动
 ORDER_TIMER_TICK_SECONDS = 5.0
 # 主动播报前最多等用户安静多久（秒），等不到就只记日志不播
@@ -165,6 +168,9 @@ _ENROLL_OWNER = re.compile(r"^(登记|注册|录入).{0,6}(声音|声纹)")
 _ENROLL_MEMBER = re.compile(r"^添加家人[，,]?\s*(?P<name>.*)$")
 _ENROLL_DROP = re.compile(r"^删除家人[，,]?\s*(?P<name>.*)$")
 _ENROLL_CANCEL = re.compile(r"^取消(登记|注册)$")
+# 声纹复验时用户只会说“我是主人/是我/本人”，这类纯身份声明验证通过后
+# 不该送进业务：实测被转给滴滴只会回 400「未能识别操作意图」，再触发一次重复追问。
+_IDENTITY_ONLY = re.compile(r"^((我是|就是我|是本人|是我|本人|主人)[，,、。.\s]?)+$")
 
 # 声纹要有足够长的人声才判得准：CAM++ 在 0.5 秒以下基本是随机分，
 # "是的""可以"这种确认短语会被误判成"不是本人"（实测 0.49 / 0.27）。
@@ -432,6 +438,8 @@ class DeviceSession:
         self._order_degraded = False
         # 上一次问"要继续等吗"的时刻：每 2 分钟问一次，用户答"继续等"时也刷新它
         self._order_last_remind_at = 0.0
+        # 上一次把在途状态刷到屏幕的时刻
+        self._order_screen_at = 0.0
         self._announced: set[tuple[int, str]] = set()
         self._announced_plates: set[tuple[str, str]] = set()
         # 是否已经匹配到司机（决定“还没接单”提醒要不要发）
@@ -710,6 +718,8 @@ class DeviceSession:
             self._utterance_finalized = False
             # 抢话后用户还在说：必须恢复推流，否则后面的话全被当成播报期回声丢掉
             self._asr_paused = False
+            # 播报这段静默不算“通道无回应”，恢复时把计时起点顺延
+            self._asr_active_at = time.monotonic()
         finally:
             self._barging = False
 
@@ -781,6 +791,7 @@ class DeviceSession:
         self.turn_id += 1
         # 用户开口/抢话：恢复推流（播报期挂起过）
         self._asr_paused = False
+        self._asr_active_at = time.monotonic()
         # 用户抢话：停止当前播报。只有真的在播报时才断开 TTS 连接，
         # 正常多轮对话要复用这条连接（星辰新建连接约一半概率被 1002 拒绝）
         if self.speaking:
@@ -930,6 +941,7 @@ class DeviceSession:
         self._replay_ring.clear()
         # 设备已经停播：恢复推流，紧接着补发的 1 秒预录要能进识别通道
         self._asr_paused = False
+        self._asr_active_at = time.monotonic()
         # 设备本地打断后会直接回到聆听态（AFE 一直开着，不会再发 listen start），
         # 网关这边必须把状态对齐，否则重建识别通道会被 listening=False 拦掉
         self.listening = True
@@ -1025,12 +1037,12 @@ class DeviceSession:
     async def _push_text_only(self, turn: int, text: str):
         """只让屏幕上出字、不出声：等待类占位用，避免用户对着黑屏干等。
 
-        走的是和正常播报同一条发送链路，所以文字会在毫秒级上屏；
-        后面真正的回复到达时会在同一条会话里继续显示。
+        用 "screen" 帧：播放侧只发字幕指令、不进 TTS。早先用 "text" 帧，
+        占位语会被念出来、还和后面的报价粘成一句（"正在查询价格车型与预估价"）。
         """
         if not text or turn != self.turn_id:
             return
-        await self.frame_queue.put(("text", text, turn, self._playback_id))
+        await self.frame_queue.put(("screen", text, turn, self._playback_id))
 
     async def _push_quote_hint(self, text: str):
         """起终点都确认好、真正发去报价之前，先推一句占位：起点…终点…正在查询价格…"""
@@ -1165,6 +1177,7 @@ class DeviceSession:
         self._order_since = int(time.time())
         self._order_started_at = time.monotonic()
         self._order_event_at = time.monotonic()
+        self._order_screen_at = time.monotonic()
         # 只在首次进入盯单时起算；重连/重复调用不能把 2 分钟间隔清零，
         # 否则用户答一句"继续等"就会马上又被问一次
         if self._order_last_remind_at <= 0:
@@ -1263,6 +1276,19 @@ class DeviceSession:
                             self.flow_key, "no_driver", "司机还没接单，要继续等吗？"
                         )
                     )
+            # 订单在途的"在等/已接单"状态每隔一会儿刷到屏幕上：
+            # 设备一回待命就会清空字幕，不刷的话用户根本看不出这单还盯着没盯
+            if time.monotonic() - self._order_screen_at >= ORDER_SCREEN_REFRESH_SECONDS:
+                self._order_screen_at = time.monotonic()
+                minutes = max(1, int((time.monotonic() - self._order_started_at) // 60))
+                await self._push_text_only(
+                    self.turn_id,
+                    (
+                        f"司机已接单 {minutes} 分钟"
+                        if self._driver_seen
+                        else f"等司机接单 {minutes} 分钟"
+                    ),
+                )
 
     async def _order_watch_loop(self):
         """SSE 订阅 + 断线重连 + 事件去重。"""
@@ -1361,7 +1387,10 @@ class DeviceSession:
                 break
             await asyncio.sleep(0.3)
         if not ready:
-            logger.info("用户一直在说话/设备在播报，这条先不播：%s", text)
+            # 用户在说话/设备在播报，插话会打断他：声音先不播，但必须上屏，
+            # 否则司机接单、订单结束这类关键信息就这么静默丢了（实测连丢三次）。
+            logger.info("用户一直在说话/设备在播报，这条改成上屏：%s", text)
+            await self._push_text_only(self.turn_id, text)
             return
         self.turn_id += 1
         self.abort_event.clear()
@@ -1736,6 +1765,13 @@ class DeviceSession:
                     sentence_pcm = tail
             if await self._voiceprint_gate(turn, text, sentence_pcm):
                 return
+            # 声纹复验通过后的纯身份声明（"我是主人"）：本地消化，不外发给业务。
+            # 不外发的同时把被打断的那个问题重问一遍，用户才知道接下来该答什么。
+            if Config.VOICEPRINT_ENABLED and _IDENTITY_ONLY.match(clean):
+                logger.info("声纹复验语句，本地消化不外发：%s", text)
+                prompt = self._pending_prompt()
+                await self._enqueue_reply(turn, prompt or "好的，请继续说。")
+                return
             # 用户对"要继续等吗"的回答：本地直接消化，不要发给滴滴。
             # 滴滴流程里没有"继续等待"这一步，发过去只会回"没听懂"，
             # 紧接着网关又把同一句问一遍——实测 19 秒内问了两次。
@@ -2040,8 +2076,16 @@ class DeviceSession:
             await asyncio.sleep(min(wait, 5.0))
         try:
             await self.send_json(xp.system_message("end_session"))
+            logger.info("已下发 end_session，设备应回待机")
         except Exception:
             logger.exception("下发 end_session 失败")
+        # 4G 半开连接时这一条可能被丢在发送缓冲里（send 不报错、设备收不到），
+        # 设备就会一直卡在"说话"。隔 300ms 补发一条，设备侧对 end_session 幂等。
+        await asyncio.sleep(0.3)
+        try:
+            await self.send_json(xp.system_message("end_session"))
+        except Exception:
+            logger.exception("补发 end_session 失败")
         self.last_activity = time.monotonic()
 
     async def send_json(self, payload: str):

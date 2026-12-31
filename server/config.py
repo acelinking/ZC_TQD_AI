@@ -145,8 +145,6 @@ class Config:
     # 终端设备没有 GPS，由配置注入定位与城市；定位留空则由智能体在对话里追问
     AGENT_DEVICE_LOCATION = os.getenv("AGENT_DEVICE_LOCATION", "")
     AGENT_CITY = os.getenv("AGENT_CITY", "")
-    # 高德 Web 服务 key：目前只在 IP 定位里用到（已不调高德逆地理/智能硬件定位）
-    AMAP_KEY = os.getenv("AMAP_KEY", "")
     # 腾讯位置服务 key：Wi-Fi 模式下用周边 AP 的 BSSID 列表换坐标（智能硬件定位）
     TENCENT_LBS_KEY = os.getenv("TENCENT_LBS_KEY", "")
     # key 开了签名校验时要填 SK（.env 里叫 TENCENT_LBS_SecretKey）
@@ -163,10 +161,7 @@ class Config:
 
     # ---------- 增值服务：天气 / 音乐 / 跑腿 / 快递 ----------
     # 一律"配了才用"：留空时技能不发请求，只播一句"还没配置"
-    # 和风天气：控制台 → 项目管理 → KEY
-    QWEATHER_KEY = os.getenv("QWEATHER_KEY", "")
-    # 接口域名，留空用官方 https://devapi.qweather.com
-    QWEATHER_API_BASE = os.getenv("QWEATHER_API_BASE", "")
+    # 天气走腾讯位置服务 /ws/weather/v1，和地图搜索共用 TENCENT_LBS_KEY，不另配 key
     # 音乐搜索：GET {base}/search?keywords=&limit=，只播歌名与歌手，不播放
     MUSIC_API_BASE = os.getenv("MUSIC_API_BASE", "")
     MUSIC_API_KEY = os.getenv("MUSIC_API_KEY", "")

@@ -1,9 +1,10 @@
 """把设备上报的定位信息换成城市/坐标，供起点预填使用。
 
-按可信度依次尝试：
-1. 模组 LBS：4G 模式下 ML307 注册到网络后，hello 里的 lbs 字段（经纬度）；
-2. 腾讯「智能硬件定位」：hello 里的 wifi_scan（周边 AP 的 BSSID+RSSI），
-   Wi-Fi 模式用它，接口 POST https://apis.map.qq.com/ws/location/v1/network ；
+按精度依次尝试：
+1. 腾讯「智能硬件定位」：hello 里的 wifi_scan（周边 AP 的 BSSID+RSSI），
+   精度几十米，比基站准一个数量级；AP 少于 3 个时不值得试；
+2. 模组 LBS：4G 模式下 ML307 注册到网络后，hello 里的 lbs 字段（经纬度），
+   基站定位误差通常 400 米左右，作为 WiFi 定不出来时的兜底；
 3. 公网 IP：只给城市，不取坐标，不能当起点。
 
 高德的服务一律不调用（智能硬件定位和逆地理都没开通）。有坐标时城市可能为空，
@@ -114,21 +115,11 @@ def _tencent_sig(path: str, params: dict, sk: str) -> str:
     return hashlib.md5(raw.encode("utf-8")).hexdigest()
 
 
-async def _locate_by_wifi(device_id: str, board: dict) -> GeoInfo | None:
-    """腾讯位置服务「智能硬件定位」：周边 AP 的 BSSID+信号强度换坐标。
+def _wifi_infos(board: dict) -> list[dict]:
+    """把 hello 里的 wifi_scan 转成腾讯接口要的 [{"mac","rssi"}]。"""
 
-    Wi-Fi 模式下 4G 模组没注册、没有 LBS，只能靠这个。固件把开机扫描到的
-    周边 AP 列表（wifi_scan）放进 hello，这里转给腾讯接口：
-        POST https://apis.map.qq.com/ws/location/v1/network
-    单个 AP 定不了位，至少要几个（手机热点在家也够用）。
-    """
-
-    key = Config.TENCENT_LBS_KEY
-    wifi = board.get("wifi_scan") or []
-    if not key or not wifi:
-        return None
     infos: list[dict] = []
-    for item in wifi[:20]:
+    for item in (board.get("wifi_scan") or [])[:20]:
         mac = str(item.get("mac") or "").replace(":", "").replace("-", "").strip().lower()
         if len(mac) != 12:
             continue
@@ -137,8 +128,23 @@ async def _locate_by_wifi(device_id: str, board: dict) -> GeoInfo | None:
         except (TypeError, ValueError):
             continue
         infos.append({"mac": mac, "rssi": rssi})
-    if not infos:
+    return infos
+
+
+async def _locate_by_wifi(
+    device_id: str, board: dict, infos: list[dict] | None = None
+) -> GeoInfo | None:
+    """腾讯位置服务「智能硬件定位」：周边 AP 的 BSSID+信号强度换坐标。
+
+    单个 AP 定不了位，至少要几个（手机热点在家也够用）。4G 模式下模组没扫
+    周边 AP 时这里返回 None，由调用方回退到基站定位。
+    """
+
+    key = Config.TENCENT_LBS_KEY
+    wifi = _wifi_infos(board) if infos is None else infos
+    if not key or not wifi:
         return None
+    infos = wifi
     # 不要传 get_poi=1：它会额外查周边 POI，实测在这个 key 上直接返回
     # 121「每日调用量已达到上限」，把整个定位请求也一起判失败。
     # 地址和候选上车点本来就由滴滴的 tools 反查，这里只要坐标。
@@ -233,14 +239,27 @@ async def _locate_by_ip(ip: str, force: bool = False) -> GeoInfo | None:
     )
 
 
+# WiFi 定位至少要有这么多个 AP 才值得试：一两个热点基本定不出位置
+WIFI_MIN_APS = 3
+
+
 async def resolve(device_id: str, board: dict | None, client_ip: str = "") -> GeoInfo | None:
     """设备连上来时算一次位置，结果按 device_id 缓存。"""
 
     if not device_id:
         return None
-    info = await _locate_by_lbs(board or {})
+    board = board or {}
+    wifi_infos = _wifi_infos(board)
+    info: GeoInfo | None = None
+    # WiFi 定位精度几十米，基站 400 米：AP 够多就先走 WiFi，定不出来再回退基站
+    if len(wifi_infos) >= WIFI_MIN_APS:
+        info = await _locate_by_wifi(device_id, board, wifi_infos)
+        if info is None:
+            logger.info(
+                "WiFi 定位没结果（周边 %d 个 AP），回退基站定位", len(wifi_infos)
+            )
     if info is None:
-        info = await _locate_by_wifi(device_id, board or {})
+        info = await _locate_by_lbs(board)
     if info is None:
         # 模组没注册（cereg 里没有 tac/ci）通常是设备在走 Wi-Fi：4G 出口 IP
         # 跨省那套误判不成立，家里的宽带 IP 和实际城市一致，用它兜个城市，
