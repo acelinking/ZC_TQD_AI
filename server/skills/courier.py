@@ -48,6 +48,8 @@ _FROM_TO = re.compile(r"从(?P<start>.+?)(?:送到|寄到|发到|到|去)(?P<end
 _SEND_TO = re.compile(
     r"(?:送到|寄到|送去|发到|拿去|送(?:个|份|一)?[^，,。]{0,10}?到)(?P<end>.+)"
 )
+# "从白塘景苑3幢送份文件到…"里的"送份文件"是动作不是地名，取起点时剥掉
+_FROM_NOISE = re.compile(r"(?:送|寄|带)(?:个|份|一)?[^到去]{0,6}$")
 _BUILDING = re.compile(r"(?:[0-9]+|[一二三四五六七八九十百零]+)\s*(?:号楼|号院|幢|栋|单元|室)")
 
 # key 用 device_id：设备掉线重连能接上原来的流程（和打车域的绑定键一致）
@@ -186,7 +188,8 @@ class CourierSkill:
         # 一句话里同时说了起终点（"从公司送到家"），或只说目的地（"送份文件到园区"）
         whole = _FROM_TO.search(raw)
         if whole and not flow.get("from_place") and not flow.get("to_place"):
-            flow["from_keyword"] = whole.group("start")
+            start = _FROM_NOISE.sub("", _clean(whole.group("start"))) or whole.group("start")
+            flow["from_keyword"] = start
             flow["to_keyword"] = whole.group("end")
             raw = ""
         else:

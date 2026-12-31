@@ -78,6 +78,12 @@ def last_state(session_id: str) -> dict:
     return state.as_dict() if state is not None else {}
 
 
+def current(session_id: str) -> str:
+    """当前会话正在用的技能名；网关据此只对特定业务做专属处理。"""
+
+    return _active.get(session_id, "")
+
+
 def awaiting_input(session_id: str) -> bool:
     return bool(last_state(session_id).get("awaiting_input"))
 

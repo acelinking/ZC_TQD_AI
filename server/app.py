@@ -20,6 +20,7 @@ from agent.didi import AgentError as AgentBusinessError
 from orchestrator import alive as agent_alive
 from orchestrator import awaiting_input as agent_awaiting_input
 from orchestrator import conversation_id_of as agent_conversation_id
+from orchestrator import current as agent_current_skill
 from orchestrator import event_terminal as agent_event_terminal
 from orchestrator import event_text as agent_event_text
 from orchestrator import last_state as agent_last_state
@@ -1881,8 +1882,10 @@ class DeviceSession:
             self._spec_fp = ""
             self._spec_done_text = ""
             self._logged_partial = ""
-            # 滴滴要花近 1 秒才返回，先把起终点和"正在查询价格"上屏
-            await self._push_quote_hint(clean)
+            # 滴滴要花近 1 秒才返回，先把起终点和"正在查询价格"上屏。
+            # 这句是打车专用的，跑腿/其他技能不要借用，否则会把"送份文件"当成起点念
+            if agent_current_skill(self.flow_key) == "taxi":
+                await self._push_quote_hint(clean)
             # 订单类问句：不管本地还记不记得这单，都先让滴滴查当下状态。
             # 换会话/重连后本地上下文没了，原句发过去会被当成新行程、反问出发地（实测）。
             # 取消/退单不是查询，不能改写成"查询订单"——那样永远取消不掉。
