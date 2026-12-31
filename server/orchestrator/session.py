@@ -167,3 +167,51 @@ def notice(session_id: str, kind: str, default: str = "") -> str:
         if text:
             return text
     return default
+
+
+# ---------------------------------------------------------------- 轮内槽位
+# 一句话下发前、回复播报前的那几步判断（选候选、确认楼栋号、追问出发地、
+# 订单查询改写、报价占位）都是业务知识，主控只调用、不解释。
+def _capability(session_id: str, capability: str):
+    skill = _owner(session_id)
+    if skill is not None and supports(skill, capability):
+        return skill
+    return None
+
+
+def intercept(session_id: str, text: str, clean: str):
+    """下发前让当前技能先做本地判定；技能没这能力时返回 None。"""
+
+    skill = _capability(session_id, "intercept")
+    if skill is None:
+        return None
+    return skill.intercept(text, clean, context.get(session_id))
+
+
+def prepare(session_id: str, clean: str) -> str:
+    """下发前改写文本（例如订单类问句改成"查询订单"）；不改写返回空串。"""
+
+    skill = _capability(session_id, "prepare")
+    return skill.prepare(clean, context.get(session_id)) if skill else ""
+
+
+def peek_reply(session_id: str, text: str) -> str:
+    """技能回复进播报前的改写（例如"楼栋号"改成一句候选确认）。"""
+
+    skill = _capability(session_id, "peek_reply")
+    return skill.peek_reply(text, context.get(session_id)) if skill else text
+
+
+def screen_hint(session_id: str, clean: str) -> str:
+    """下发前先上屏的占位文字；没有就返回空串。"""
+
+    skill = _capability(session_id, "screen_hint")
+    return skill.screen_hint(clean, context.get(session_id)) if skill else ""
+
+
+def post_turn(session_id: str, spoken: str, state: dict) -> None:
+    """一轮结束后把"这一轮问了什么"记进技能的槽位状态。"""
+
+    skill = _capability(session_id, "post_turn")
+    if skill is not None:
+        skill.post_turn(spoken, state, context.get(session_id))

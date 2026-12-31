@@ -23,6 +23,22 @@ class SkillContext:
 
 
 @dataclass
+class TurnDecision:
+    """技能对"这句话接下来怎么办"的本地判定，主控照此执行。
+
+    主控不再认识任何业务槽位：选候选、确认楼栋号、追问出发地、重报新行程
+    这些判断都由技能自己做，结论放在这里。
+    """
+
+    text: str = ""                              # 改写后要下发的文本，空表示原样
+    say: str = ""                               # 本地消化的话术，直接播报
+    handled: bool = False                       # True=本轮到此为止，不再下发
+    reset: bool = False                         # 先丢掉本技能的流程再下发
+    watch_touched: bool = False                 # 刚回答了长任务的"要继续等吗"，
+                                                # 盯单提醒计时重新开始
+
+
+@dataclass
 class WatchSpec:
     """长任务监听：编排层据此订阅事件并主动播报。
 
@@ -75,6 +91,10 @@ class Skill(Protocol):
       event_text / event_terminal（长任务事件怎么播、怎么算结束）、
       alive（当前状态是否还有在途任务）、notice（长任务过程中的固定话术）。
       编排层用 supports() 探测，没有就跳过，不会因为缺能力报错。
+    - 可选能力（轮内槽位）：intercept（下发前本地判定，返回 TurnDecision）、
+      prepare（下发前改写文本）、peek_reply（回复入播报前改写）、
+      screen_hint（下发前上屏占位）、post_turn（一轮结束后记录槽位状态）。
+      主控只按返回的结论执行，具体判断留在技能里。
 
     技能跑在独立进程里时，这套契约对应一组 HTTP 端点，实现方照这个形状返回即可：
     - POST /turn      {text, device_id, session_id, intent_fp} -> {"speech": "..."}

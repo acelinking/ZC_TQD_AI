@@ -20,14 +20,18 @@ from agent.didi import AgentError as AgentBusinessError
 from orchestrator import alive as agent_alive
 from orchestrator import awaiting_input as agent_awaiting_input
 from orchestrator import conversation_id_of as agent_conversation_id
-from orchestrator import current as agent_current_skill
 from orchestrator import event_terminal as agent_event_terminal
 from orchestrator import event_text as agent_event_text
+from orchestrator import intercept as agent_intercept
 from orchestrator import last_state as agent_last_state
 from orchestrator import notice as agent_notice
+from orchestrator import peek_reply as agent_peek_reply
+from orchestrator import post_turn as agent_post_turn
+from orchestrator import prepare as agent_prepare
 from orchestrator import reply as agent_reply
 from orchestrator import reset as agent_reset
 from orchestrator import arbitrate as agent_arbitrate
+from orchestrator import screen_hint as agent_screen_hint
 from orchestrator import speculate as agent_speculate
 from orchestrator import subscribe_events as agent_subscribe_events
 from audio.opus_codec import OpusDecoder
@@ -42,30 +46,14 @@ from gateway.dsp import (
     speech_seconds as _speech_seconds,
 )
 from gateway.rules import (
-    CHOICE_PROMPT_WORDS,
     EXIT_WORDS,
-    LIST_CHOICE as _LIST_CHOICE,
-    ORIGIN_CHOICE as _ORIGIN_CHOICE,
-    WAIT_REFUSE_WORDS as _WAIT_REFUSE_WORDS,
-    WAIT_REPLY as _WAIT_REPLY,
     announce_key as _announce_key,
-    extract_candidates as _extract_candidates,
-    has_building_number as _has_building_number,
-    is_affirmative as _is_affirmative,
-    looks_like_cancel as _looks_like_cancel,
     looks_like_command as _looks_like_command,
-    looks_like_full_trip as _looks_like_full_trip,
-    looks_like_incomplete_place as _looks_like_incomplete_place,
-    looks_like_new_trip as _looks_like_new_trip,
-    looks_like_order_query as _looks_like_order_query,
     looks_like_short_command as _looks_like_short_command,
     looks_like_specific_place as _looks_like_specific_place,
     looks_like_urgent_command as _looks_like_urgent_command,
     looks_like_wake as _looks_like_wake,
     needs_continuation as _needs_continuation,
-    option_index as _option_index,
-    pick_candidate as _pick_candidate,
-    pick_closest_candidate as _pick_closest_candidate,
 )
 from gateway.text import (
     char_overlap as _char_overlap,
@@ -196,11 +184,6 @@ def _device_trust(device_id: str) -> str:
     return name if time.monotonic() - at <= VOICEPRINT_DEVICE_TRUST_SECONDS else ""
 
 
-# 从滴滴回复里扒出起终点，用于"报价前先上屏"的占位文字
-_TRIP_ORIGIN = re.compile(r"起点[:：]?\s*([^，,。；;、]{2,30})")
-_TRIP_DEST = re.compile(r"终点[:：]?\s*([^，,。；;、]{2,30})")
-
-
 def _speaker_embedder() -> SpeakerEmbedder:
     global _EMBEDDER
     if _EMBEDDER is None:
@@ -326,23 +309,8 @@ class DeviceSession:
         # 最后 1 秒麦克风音频，这批帧会早于 listen start 到达。到这个时间点之前
         # 不能按“新一轮开始”把 pending 缓存清掉，否则打断时说的话又丢了。
         self._pending_keep_until = 0.0
-        # 上一轮是否在问用户“从哪里出发”
-        self._asked_origin = False
-        # 上一轮是否在让用户从多个候选位置里选一个（决定“第一个”要不要直接映射成序号）
-        self._awaiting_choice = False
-        # 上一轮播报里给出的候选点位（用户回答时按名字确认，不再让滴滴重新搜）
-        self._choice_candidates: list[str] = []
-        # 最近一次用户说的话：判断"用户已经说到具体楼栋号"要用它
-        self._last_user_text = ""
-        # 网关替用户挑好的候选点位（正在等用户说"对/是"确认）
-        self._confirm_candidate = ""
-        # 当时滴滴给出的全部候选，用户改口时还能在里面重新挑
-        self._confirm_alternatives: list[str] = []
-        # 候选已改成一句确认：同一段回复后面拖的"你要选哪个位置/请说名称或序号"要丢掉
-        self._suppress_choice_tail = False
-        # 最近一次从滴滴回复里扒到的起终点：报价前先上屏用
-        self._trip_origin = ""
-        self._trip_destination = ""
+        # 叫车的槽位（等选位置/等确认候选/在问出发地/起终点）都在打车技能里，
+        # 主控只按技能给的 TurnDecision 执行，这里不再保留业务状态。
         # 同一轮的重复终稿（星辰常把同一句吐两遍，只差几个字）：记下来过滤
         self._last_handled_turn = -1
         self._last_handled_clean = ""
@@ -475,7 +443,9 @@ class DeviceSession:
         self.conversation_done = False
 
     async def run(self):
-        hello = json.loads(await asyncio.wait_for(self.ws.receive_text(), timeout=10))
+        # 设备刚唤醒/刚重连时会先在本地做一堆事（开机扫 AP、TLS 握手、内存吃紧），
+        # hello 偶尔会晚到；10 秒太短会把正常设备当成探测连接踢掉，放宽到 20 秒。
+        hello = json.loads(await asyncio.wait_for(self.ws.receive_text(), timeout=20))
         if hello.get("type") != "hello":
             raise RuntimeError("首条消息不是 hello")
 
@@ -977,54 +947,15 @@ class DeviceSession:
         await self.tts_queue.put((self.turn_id, question))
         self._last_reply_turn = self.turn_id
 
-    def _maybe_confirm_candidate(self, text: str) -> str:
-        """用户已经说到具体楼栋号时，不再让他从"附近有多个位置"里挑：
-
-        直接从候选里挑最相近的一个，改成一句确认（"请问是XXX吗？"），
-        用户说"对/是"就把这个候选名发给滴滴。挑不出来就保持原样。
-        """
-        if not text:
-            return text
-        if self._suppress_choice_tail:
-            # 已经改成一句确认了，同一段回复后面拖的"你要选哪个位置？/请说名称或序号："
-            # 不要再播，否则用户听完确认问句又听到一句"请说名称或序号"，不知道答什么。
-            if (
-                any(word in text for word in CHOICE_PROMPT_WORDS)
-                or "哪个位置" in text
-                or "名称或序号" in text
-            ):
-                logger.info("候选已改确认，跳过原候选追问：%s", text)
-                return ""
-            self._suppress_choice_tail = False
-        if not (_LIST_CHOICE.search(text) or _ORIGIN_CHOICE.search(text)):
-            return text
-        utterance = self._last_user_text
-        if not utterance or not _has_building_number(utterance):
-            return text
-        candidates = _extract_candidates(text)
-        picked = _pick_closest_candidate(utterance, candidates)
-        if not picked:
-            return text
-        self._confirm_candidate = picked
-        self._confirm_alternatives = list(candidates)
-        self._awaiting_choice = False
-        self._choice_candidates = []
-        self._suppress_choice_tail = True
-        logger.info("用户已说到具体楼栋（%s），直接确认最相近候选：%s", utterance, picked)
-        return f"请问是{picked}吗？"
-
     async def _enqueue_reply(self, turn: int, text: str):
-        """信息段和结尾问句分开入队：长播报被打断时，问句还能完整播出去。"""
-        text = self._maybe_confirm_candidate(text)
+        """信息段和结尾问句分开入队：长播报被打断时，问句还能完整播出去。
+
+        "楼栋号改一句确认"这类改写属于业务槽位，交给当前技能处理；
+        技能没这能力时原样返回。
+        """
+        text = agent_peek_reply(self.flow_key, text)
         if not text:
             return
-        # 记下这句话里的起终点，下一轮发往滴滴前先上屏
-        matched = _TRIP_ORIGIN.search(text)
-        if matched:
-            self._trip_origin = matched.group(1).strip()
-        matched = _TRIP_DEST.search(text)
-        if matched:
-            self._trip_destination = matched.group(1).strip()
         info, question = _split_question(text)
         if info:
             await self.tts_queue.put((turn, info))
@@ -1045,29 +976,15 @@ class DeviceSession:
             return
         await self.frame_queue.put(("screen", text, turn, self._playback_id))
 
-    async def _push_quote_hint(self, text: str):
-        """起终点都确认好、真正发去报价之前，先推一句占位：起点…终点…正在查询价格…"""
+    async def _push_screen_hint(self, text: str):
+        """下发前先上屏一句占位（内容由技能给，例如报价前的"起点…终点…"）。
 
-        if not text or self._order_alive():
+        这句是业务话术，主控只负责放到屏幕上：跑腿/其他技能不要借用。
+        """
+
+        hint = agent_screen_hint(self.flow_key, text)
+        if not hint:
             return
-        # 取消、查询订单、问司机这类不会重新报价，不要乱推
-        if any(word in text for word in ("取消", "查询", "订单", "司机", "多久")):
-            return
-        likely_quote = any(word in text for word in ("到", "去", "从", "出发", "选", "号"))
-        if not likely_quote:
-            return
-        # 用户这句如果自带"从A到B"，直接用，比缓存新
-        origin, destination = self._trip_origin, self._trip_destination
-        matched = re.match(r".*?从(.{2,20}?)(?:到|去)(.{2,20})$", text)
-        if matched:
-            origin, destination = matched.group(1).strip(), matched.group(2).strip()
-        # 起终点缺一个都不推：还在追问出发地/目的地时就上屏"正在查询价格"，
-        # 用户会以为已经在报价下单了（实测只说了一句目的地就弹这句）。
-        if not (origin and destination):
-            logger.info("起终点还没确认，先不推报价占位：%s", text[:20])
-            return
-        hint = f"起点{origin}，终点{destination}，正在查询价格…"
-        logger.info("报价前占位：%s", hint)
         await self._push_text_only(self.turn_id, hint)
 
     def _drain_tts_queue(self):
@@ -1567,6 +1484,22 @@ class DeviceSession:
         await self.listener.on_end(session)
 
     # ---------------------------------------------------------- 声纹鉴权
+    async def _ask_voiceprint(self, turn: int, text: str) -> None:
+        """声纹复验提示不插播：设备正在播报时排队，等这一轮播完再说。"""
+
+        if not self._asr_paused:
+            await self._enqueue_reply(turn, text)
+            return
+
+        async def _later() -> None:
+            deadline = time.monotonic() + 30
+            while self._asr_paused and time.monotonic() < deadline:
+                await asyncio.sleep(0.2)
+            await self._enqueue_reply(turn, text)
+
+        asyncio.create_task(_later())
+        logger.info("声纹复验提示排队，等本轮播报结束再播")
+
     async def _voiceprint_gate(self, turn: int, text: str, pcm: bytes) -> bool:
         """身份闸门：返回 True 表示这句话已经被拦下，调用方不要再往下走。
 
@@ -1605,7 +1538,7 @@ class DeviceSession:
             if fresh:
                 logger.info("沿用已确认的身份：%s", fresh)
                 return False
-            await self._enqueue_reply(turn, "请把刚才的话说完整一点，我要确认是主人。")
+            await self._ask_voiceprint(turn, "请把刚才的话说完整一点，我要确认是主人。")
             return True
         vector = _speaker_embedder().embed(pcm)
         if vector is None:
@@ -1618,7 +1551,7 @@ class DeviceSession:
             )
             if identity:
                 return False
-            await self._enqueue_reply(turn, "没听清，请完整说一遍刚才的话，我要确认是主人。")
+            await self._ask_voiceprint(turn, "没听清，请完整说一遍刚才的话，我要确认是主人。")
             return True
         match = store.identify(self.device_id, vector)
         # 每一句都记分数：排查"别人怎么进来的"时，没有分数只能猜
@@ -1637,8 +1570,19 @@ class DeviceSession:
             _TRUSTED_DEVICES[self.device_id] = (match.name, self._voiceprint_at)
             return False
         if match.status == "retry":
+            if self._voiceprint_name and (
+                time.monotonic() - self._voiceprint_at <= VOICEPRINT_SESSION_TTL_SECONDS
+            ):
+                # 会话身份已经确认过：中间档分数不足以推翻它。原来这里会插一句
+                # "没听清…我要确认是主人"，正好打断叫车的下一步问答（15:24 实测）。
+                logger.info(
+                    "声纹分数 %.2f 中间档，会话身份已确认（%s），不打断本轮",
+                    match.score,
+                    self._voiceprint_name,
+                )
+                return False
             logger.info("声纹分数 %.2f 落在中间档，要求复验", match.score)
-            await self._enqueue_reply(turn, "没听清，请再说一遍刚才的话，我要确认是主人。")
+            await self._ask_voiceprint(turn, "没听清，请再说一遍刚才的话，我要确认是主人。")
             return True
         if self._voiceprint_name:
             logger.info("声纹分数 %.2f 明显不符，撤销本会话的声纹授权", match.score)
@@ -1750,10 +1694,6 @@ class DeviceSession:
                 self.turn_id += 1
                 turn = self.turn_id
                 logger.info("上一轮回复未播完，作废旧回复后按新的一句处理：%s", text[:20])
-            # 记下用户原话：后面判断"是否已经说到具体楼栋号"要用
-            self._last_user_text = text
-            # 用户开口了：上一段回复的候选追问尾巴不再抑制
-            self._suppress_choice_tail = False
             # 声纹鉴权：名册外的人说到这里就停，不把文本送进叫车流程。
             # 优先用 VAD 切出来的这一句；打断后紧接着说的话 VAD 在回声保护期里
             # 不攒音频（实测"可以，可以"拿到 0.00 秒），这种句子退回最近 3 秒
@@ -1773,99 +1713,32 @@ class DeviceSession:
                 prompt = self._pending_prompt()
                 await self._enqueue_reply(turn, prompt or "好的，请继续说。")
                 return
-            # 用户对"要继续等吗"的回答：本地直接消化，不要发给滴滴。
-            # 滴滴流程里没有"继续等待"这一步，发过去只会回"没听懂"，
-            # 紧接着网关又把同一句问一遍——实测 19 秒内问了两次。
-            # 但"不等了/不要车了"是拒绝等待（要取消），不能当"继续等"处理：
-            # 原来只看"不等"两个字，用户说"不要继续等了"照样回"我继续盯着"。
-            cancelling_now = _looks_like_cancel(clean)
-            if self._order_alive() and (cancelling_now or _WAIT_REPLY.search(clean)):
-                self._order_last_remind_at = time.monotonic()
-                if cancelling_now or any(word in clean for word in _WAIT_REFUSE_WORDS):
-                    logger.info("用户不想再等（%s），转成取消订单", clean)
-                    text = "取消订单"
-                    clean = "取消订单"
-                else:
-                    await self._enqueue_reply(
-                        turn, "好，我继续盯着，有司机接单马上告诉您。"
-                    )
-                    return
-            # 上一轮网关替用户从"附近有多个位置"里挑好了最相近的一个并问"对吗"：
-            # 用户说"对/是/可以"就直接把这个候选名发给滴滴，不再重复列候选。
-            confirmed = self._confirm_candidate
-            alternatives = self._confirm_alternatives
-            self._confirm_candidate = ""
-            self._confirm_alternatives = []
-            if confirmed:
-                if _is_affirmative(text):
-                    logger.info("按确认候选：%s -> %s", text, confirmed)
-                    text = confirmed
-                    clean = confirmed.strip().strip("。！？!?，, ").lower().replace(" ", "")
-                elif _has_building_number(text):
-                    # 用户改口给了另一个楼栋号：在同批候选里重新挑，再确认一次
-                    repicked = _pick_closest_candidate(text, alternatives)
-                    if repicked and repicked != confirmed:
-                        logger.info("用户改口（%s），重新确认候选：%s", text, repicked)
-                        self._confirm_candidate = repicked
-                        self._confirm_alternatives = alternatives
-                        await self.tts_queue.put((turn, f"请问是{repicked}吗？"))
-                        return
-            # 上一轮在问"选哪个位置"，这句又带"第一个/序号2"：直接按序号取候选。
-            # 这句往往是"就是第一个收集部人啊…"这种粘了一堆噪声的识别结果，
-            # 原样送滴滴只会被当成新的目的地或"没听清"。
-            awaiting_choice = self._awaiting_choice
-            candidates = self._choice_candidates
-            self._awaiting_choice = False
-            if awaiting_choice:
-                index = _option_index(text)
-                if index:
-                    logger.info("按序号选候选：%s -> %s", text, index)
-                    text = index
-                    clean = index
-                else:
-                    picked = _pick_candidate(text, candidates)
-                    if picked:
-                        # 用户说的是候选里的一个（"我从白塘景苑商业街上车"），
-                        # 直接把候选全名发过去。原来把原句发过去，滴滴会拿
-                        # "白糖景苑商业街"重新做地图搜索，又列出一批位置，来回打转。
-                        logger.info("按候选名确认：%s -> %s", text, picked)
-                        text = picked
-                        clean = picked
-                    elif _looks_like_full_trip(clean):
-                        # 滴滴正在等"选哪个候选"，用户却在完整重报一趟新行程
-                        # （"我从龙墩地铁站出发，到九龙医院"）：原样送过去只会得到
-                        # "没听清说的是哪一个"，连续几次就把整个流程 aborted 掉。
-                        # 只有在同时给出起点和终点时才当新行程重置；像
-                        # "好的，就从这边出发"是在确认起点，重置会把刚确认的
-                        # 起点终点一起丢掉（实测反复问起点）。
-                        logger.info("等候选时用户重报起终点（%s），重置流程后重新解析", text)
-                        agent_reset(self.flow_key)
-                        _FLOW_KEEP_UNTIL.pop(self.flow_key, None)
-                        self._asked_origin = False
+            # 唤醒词/退出词是对语音助手本身说的，网关自己处理，不下发。
             if _looks_like_wake(clean):
                 # 只唤醒了设备，没有实际需求：静默忽略，避免播报“抱歉没听清”
                 return
             if clean in EXIT_WORDS:
                 await self.tts_queue.put((turn, "好的，再见。"))
+                self._last_reply_turn = turn
                 return
-            # 上一轮问的是"从哪里出发"，这句却只有一个 2~3 字的泛称（"苏州""园区"）：
-            # 送去滴滴会被当成起点做地图搜索，"苏州"就搜出"苏州站"当出发地。
-            # 宁可追问一句，也不能凭一个城市名定起点。
-            if self._asked_origin and _looks_like_incomplete_place(clean):
-                logger.info("出发地太含糊（%s），追问一次", text)
-                await self.tts_queue.put((turn, "你从哪里出发？"))
-                return
-            # 上一轮停在追问（等出发地/等选车型），但这句明显是在说新的目的地
-            # （"去苏州园区站"）。必须先把旧流程丢掉，否则滴滴会把它当成对
-            # "从哪里出发"的回答，结果起点和终点都变成用户没提过的地点。
-            # 只在"确实在问开放式出发地"时重置：上一轮如果是"您是从A出发吗？"
-            # 这种确认句，用户说"到白塘景苑20幢"是在纠正终点，重置会把已经确认的
-            # 起点一起丢掉，又从头问一遍（实测）。
-            if self._asked_origin and _looks_like_new_trip(clean):
-                logger.info("这句是新目的地（%s），丢弃上一轮未完成的流程", text)
-                agent_reset(self.flow_key)
-                _FLOW_KEEP_UNTIL.pop(self.flow_key, None)
-                self._asked_origin = False
+            # 叫车槽位（对"要继续等吗"的回答、候选确认、序号选位置、出发地含糊、
+            # 重报新行程）都是打车技能自己的知识：主控只按它给的结论执行。
+            decision = agent_intercept(self.flow_key, text, clean)
+            if decision is not None:
+                if decision.watch_touched:
+                    # 用户刚回答过"要继续等吗"：盯单提醒从这一刻重新计时
+                    self._order_last_remind_at = time.monotonic()
+                if decision.reset:
+                    agent_reset(self.flow_key)
+                    _FLOW_KEEP_UNTIL.pop(self.flow_key, None)
+                if decision.text:
+                    text = decision.text
+                    clean = text.strip().strip("。！？!?，, ").lower().replace(" ", "")
+                if decision.handled:
+                    if decision.say:
+                        await self.tts_queue.put((turn, decision.say))
+                        self._last_reply_turn = turn
+                    return
             self.pending_replies += 1
             buffer = ""
             pending = ""
@@ -1882,18 +1755,15 @@ class DeviceSession:
             self._spec_fp = ""
             self._spec_done_text = ""
             self._logged_partial = ""
-            # 滴滴要花近 1 秒才返回，先把起终点和"正在查询价格"上屏。
-            # 这句是打车专用的，跑腿/其他技能不要借用，否则会把"送份文件"当成起点念
-            if agent_current_skill(self.flow_key) == "taxi":
-                await self._push_quote_hint(clean)
+            # 滴滴要花近 1 秒才返回，先把起终点和"正在查询价格"上屏（技能给的占位话术）。
+            # 这句是打车专用的，跑腿/其他技能不实现 screen_hint，不会借用。
+            await self._push_screen_hint(clean)
             # 订单类问句：不管本地还记不记得这单，都先让滴滴查当下状态。
             # 换会话/重连后本地上下文没了，原句发过去会被当成新行程、反问出发地（实测）。
             # 取消/退单不是查询，不能改写成"查询订单"——那样永远取消不掉。
-            cancelling = _looks_like_cancel(clean)
-            if _looks_like_order_query(clean) and not cancelling:
-                logger.info("识别为订单查询，改为向滴滴查询当下订单：%s", clean)
-                text = "查询订单"
-                self._asked_origin = False
+            rewritten = agent_prepare(self.flow_key, clean)
+            if rewritten:
+                text = rewritten
             try:
                 async for piece in agent_reply(
                     text, self.device_id, self.flow_key, intent_fp=intent_fp
@@ -1931,7 +1801,6 @@ class DeviceSession:
                     agent_reset(self.flow_key)
                     _FLOW_KEEP_UNTIL.pop(self.flow_key, None)
                     _PENDING_PROMPTS.pop(self.device_id, None)
-                    self._asked_origin = False
                     if not self.abort_event.is_set() and turn == self.turn_id:
                         await self.tts_queue.put(
                             (turn, "刚才的对话断了，我们重新来：请说帮我叫个车去哪里。")
@@ -1952,14 +1821,8 @@ class DeviceSession:
             # 置位，写在 if 里会导致"流程保留期/出发地标记"整段被跳过，
             # 设备掉线重连后就认不出上一单还没走完（实测重连后没有恢复播报）。
             state = agent_last_state(self.flow_key)
-            # 记下这一轮问的是不是出发地，下一句太含糊时先追问
-            # "您是从A出发吗？"这种确认句不算在问出发地：用户回"到XXX"是在
-            # 纠正/补充目的地，不能当新行程把流程清掉。
-            self._asked_origin = (
-                bool(state.get("awaiting_input"))
-                and "出发" in spoken
-                and "吗" not in spoken
-            )
+            # 记下这一轮问的是不是出发地（技能自己存），下一句太含糊时先追问
+            agent_post_turn(self.flow_key, spoken, state)
             # 停在追问状态时把流程保留一段时间，供设备重连后接着用
             if state.get("awaiting_input"):
                 _FLOW_KEEP_UNTIL[self.flow_key] = time.monotonic() + FLOW_KEEP_SECONDS
@@ -2146,7 +2009,7 @@ async def device_websocket(websocket: WebSocket):
         pass
     except asyncio.TimeoutError:
         # 连上却不发 hello 的多半是探测/半开连接，不该打一整段 traceback
-        logger.warning("设备连上后 10 秒内没发 hello，关闭这条连接")
+        logger.warning("设备连上后 20 秒内没发 hello，关闭这条连接（设备会自行重连）")
     except RuntimeError as exc:
         if "hello" in str(exc):
             logger.warning("设备会话未开始：%s", exc)

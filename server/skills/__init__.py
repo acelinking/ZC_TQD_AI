@@ -1,6 +1,13 @@
 """技能注册表：新场景在这里挂一次，编排层即可路由。"""
 
-from .base import NotUnderstood, SkillContext, SkillState, WatchSpec, supports
+from .base import (
+    NotUnderstood,
+    SkillContext,
+    SkillState,
+    TurnDecision,
+    WatchSpec,
+    supports,
+)
 from .courier import CourierSkill
 from .express import ExpressSkill
 from .music import MusicSkill
@@ -38,6 +45,7 @@ __all__ = [
     "NotUnderstood",
     "SkillContext",
     "SkillState",
+    "TurnDecision",
     "WatchSpec",
     "get",
     "all_skills",

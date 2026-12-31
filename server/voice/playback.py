@@ -29,7 +29,7 @@ from gateway.dsp import (
     first_loud,
     last_loud,
 )
-from gateway.rules import CHOICE_PROMPT_WORDS, extract_candidates, trim_candidates
+from gateway.rules import trim_candidates
 from telecom.dialect import voice_of as dialect_voice
 
 from .transport import AUDIO_PACE_FACTOR
@@ -168,13 +168,6 @@ class Speaker:
         logger.info("开始播报：%s", text)
         # 候选点位只念前两个，第三个仍可报序号选
         text = trim_candidates(text)
-        # 这轮是不是在让用户挑候选位置：下一句"第一个"要能直接映射成序号
-        candidates = extract_candidates(text)
-        if candidates:
-            host._choice_candidates = candidates
-            host._awaiting_choice = True
-        elif any(word in text for word in CHOICE_PROMPT_WORDS):
-            host._awaiting_choice = True
         # 音色跟着用户方言走；同一句话换了音色就不能复用上一版音频
         voice = dialect_voice(host._dialect)
         cache_key = (text, voice)
