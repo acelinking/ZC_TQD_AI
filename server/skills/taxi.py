@@ -54,6 +54,7 @@ class _Slots:
     trip_origin: str = ""                        # 最近一次扒到的起终点：上屏占位用
     trip_destination: str = ""
     last_utterance: str = ""                     # 最近一句用户原话（判断楼栋号用）
+    last_reply: str = ""                         # 最近一句播报（确认阶段兜底用）
     touched_at: float = 0.0
 
 
@@ -65,6 +66,20 @@ def _slots(ctx: SkillContext) -> _Slots:
         _SLOTS[ctx.session_id] = slots
     slots.touched_at = now
     return slots
+
+
+def _looks_like_truncated_no(clean: str) -> bool:
+    """只回"不/现在不/不发"这类缺宾语的否定：多半是"发单"被识别吞了字。
+
+    带明确放弃词的（不叫了/不要了/取消/退单）不算截断，照常交给滴滴收尾。
+    """
+
+    if not clean or len(clean) > 4 or "不" not in clean:
+        return False
+    # 带动作宾语的（不发单/别下单）用户说清楚了，交给滴滴按拒绝处理
+    if any(word in clean for word in ("发", "单", "下")):
+        return False
+    return not any(word in clean for word in WAIT_REFUSE_WORDS)
 
 
 # 订单事件里这些状态代表这一单已经结束，播完最后一句就收尾。
@@ -157,6 +172,23 @@ class TaxiSkill:
         # 用户开口了：上一段回复的候选追问尾巴不再抑制
         slots.suppress_choice_tail = False
         decision = TurnDecision()
+        # 上一句问的是"现在发单吗？"：这里是语音最容易出错的一步。实测用户说
+        # "现在发单"，识别成"现在不在""现在不"，滴滴一次就终止了整轮叫车。
+        ask, slots.last_reply = slots.last_reply, ""
+        if "发单吗" in ask:
+            wants = any(word in clean for word in ("发单", "下单", "发吧"))
+            refuted = any(
+                word in clean for word in ("不", "别", "取消", "算了", "改天")
+            )
+            if wants and not refuted:
+                logger.info("确认阶段按发单处理，固定成确认：%s", text)
+                decision.text = "确认发单"
+                return decision
+            if _looks_like_truncated_no(clean):
+                logger.info("确认阶段收到截断的否定（%s），先追问一句，不收尾", text)
+                decision.say = "您是要现在发单，还是先不叫了？说“发单”我就下单。"
+                decision.handled = True
+                return decision
         # 用户对"要继续等吗"的回答：本地直接消化，不要发给滴滴。
         # 滴滴流程里没有"继续等待"这一步，发过去只会回"没听懂"，
         # 紧接着网关又把同一句问一遍——实测 19 秒内问了两次。
@@ -297,6 +329,8 @@ class TaxiSkill:
         matched = _TRIP_DEST.search(text)
         if matched:
             slots.trip_destination = matched.group(1).strip()
+        # 记下这一句：确认阶段（"现在发单吗？"）要据此兜底识别丢字
+        slots.last_reply = text
         return text
 
     def post_turn(self, spoken: str, state: dict, ctx: SkillContext) -> None:
