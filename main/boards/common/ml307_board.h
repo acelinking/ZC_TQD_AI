@@ -2,6 +2,8 @@
 #define ML307_BOARD_H
 
 #include <memory>
+#include <mutex>
+#include <string>
 #include <at_modem.h>
 #include "board.h"
 
@@ -29,10 +31,19 @@ public:
     std::string GetLbsJson();
     void RefreshLbs();
 
+    // 周边 AP 列表：4G 板不上 Wi-Fi，但服务端要 BSSID+信号强度调腾讯 Wi-Fi 定位，
+    // 开机时（4G 探测之前）扫一次，扫完释放 Wi-Fi 栈
+    void RunWifiScan();
+    std::string GetWifiScanJson();
+
     bool lbs_valid_ = false;
     double lbs_lng_ = 0.0;
     double lbs_lat_ = 0.0;
     int64_t lbs_at_us_ = 0;
+
+    bool wifi_scan_done_ = false;
+    std::mutex wifi_scan_mutex_;
+    std::string wifi_scan_json_ = "[]";
 };
 
 #endif // ML307_BOARD_H

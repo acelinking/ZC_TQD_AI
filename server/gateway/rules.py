@@ -31,6 +31,7 @@ EXIT_WORDS = {
 # 唤醒词本身只是“叫我起来”，不该被当成叫车需求送去智能体（否则会播报“没听清”）
 WAKE_WORDS = {
     "小美同学", "小美", "你好小智", "小智", "你好小美",
+    "阿拉丁", "阿拉丁神灯", "阿拉灯",
 }
 
 
@@ -41,10 +42,12 @@ def looks_like_command(text: str) -> bool:
 def looks_like_wake(text: str) -> bool:
     """是否只是唤醒词（含一字之差的误识别）。
 
-    ASR 把“小美同学”识别成“小北同学”这类结果时，精确匹配会漏过去，
-    这条残句送进智能体只会换来 400 和一句“抱歉，我没听清”。
+    ASR 把“小美同学”识别成“小北同学”、把“阿拉丁”识别成“阿拉灯”这类结果时，
+    精确匹配会漏过去，这条残句送进智能体只会换来 400 和一句“抱歉，我没听清”。
     """
     if text in WAKE_WORDS:
+        return True
+    if "阿拉" in text and len(text) <= 6:
         return True
     return len(text) <= 6 and text.startswith("小") and "同学" in text
 

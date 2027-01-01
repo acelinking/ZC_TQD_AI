@@ -129,7 +129,13 @@ static gd_GIF * gif_open(gd_GIF * gif_base)
     } 
     gif = lv_malloc(sizeof(gd_GIF) + 5 * width * height);
 #endif
-    if(!gif) goto fail;
+    if(!gif) {
+        ESP_LOGE(TAG, "GIF 解码缓冲分配失败：%dx%d 需要 %d 字节", width, height,
+                 (int)(sizeof(gd_GIF) + 5 * width * height));
+        goto fail;
+    }
+    ESP_LOGI(TAG, "GIF 解码缓冲：%dx%d 共 %d 字节，ptr=%p", width, height,
+             (int)(sizeof(gd_GIF) + 5 * width * height), gif);
     memcpy(gif, gif_base, sizeof(gd_GIF));
     gif->width  = width;
     gif->height = height;
@@ -606,7 +612,22 @@ read_image_data(gd_GIF * gif, int interlace)
             y = p / gif->fw;
             if(interlace)
                 y = interlaced_line_index((int) gif->fh, y);
-            gif->frame[(gif->fy + y) * gif->width + gif->fx + x] = entry.suffix;
+            if(gif->frame == NULL) {
+                ESP_LOGW(TAG, "GIF 帧缓冲为空，放弃这一帧");
+                lv_free(table);
+                return -1;
+            }
+            {
+                int frame_index = (gif->fy + y) * gif->width + gif->fx + x;
+                if(frame_index < 0 || frame_index >= gif->width * gif->height) {
+                    // 以前这里直接写，越界就触发 StoreProhibited 崩溃并重启
+                    ESP_LOGW(TAG, "GIF 帧写入越界（idx=%d, %dx%d），放弃这一帧",
+                             frame_index, gif->width, gif->height);
+                    lv_free(table);
+                    return -1;
+                }
+                gif->frame[frame_index] = entry.suffix;
+            }
             if(entry.prefix == 0xFFF)
                 break;
             else

@@ -97,6 +97,8 @@ private:
     // 单工聆听超时：manual 模式下服务端不会自己收尾，靠这个看门狗兜底
     esp_timer_handle_t listen_timeout_timer_handle_ = nullptr;
     std::chrono::steady_clock::time_point last_voice_at_;
+    // 播报看门狗：解码队列空着的起始时刻（服务端音频断了就给设备回待机）
+    std::chrono::steady_clock::time_point speaking_idle_since_;
     std::string last_error_message_;
     AudioService audio_service_;
 
@@ -111,6 +113,7 @@ private:
     void OnWakeWordDetected();
     void CheckBargeIn();
     void CheckListenTimeout();
+    void CheckSpeakingTimeout();
     ListeningMode GetDefaultListeningMode() const;
     void CheckNewVersion(Ota& ota);
     void CheckAssetsVersion();

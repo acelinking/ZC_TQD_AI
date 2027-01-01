@@ -16,7 +16,8 @@ from capabilities import geo
 # 技能与具体智能体由编排层决定，网关这边只认这几个入口
 from orchestrator import NotUnderstood as AgentNotUnderstood
 # 业务错误（预估过期、参数不对等）和"没听懂"不是一回事：前者要把原因播给用户
-from agent.didi import AgentError as AgentBusinessError
+from contracts import BusinessError as AgentBusinessError
+from contracts import Unavailable as AgentUnavailable
 from orchestrator import alive as agent_alive
 from orchestrator import awaiting_input as agent_awaiting_input
 from orchestrator import conversation_id_of as agent_conversation_id
@@ -106,16 +107,11 @@ SPECULATE_TTL_SECONDS = 8.0
 # 短句合并后再送 TTS：车型列表这类碎片句逐个请求会被星辰限流，
 # 合并到 60 字左右既能保证首包快，也能把一轮的请求数压到 1~2 次
 TTS_MERGE_CHARS = 60
-# ASR 就绪前最多缓存 1.5 秒 16 kHz 单声道音频。
-# 4G 下 ASR 会话建立要 7 秒以上，原来缓存 10 秒会把这 7 秒旧音频一次性补推，
-# 旧内容被当成新话重新识别（同一句话被判成 3 轮）。只补最后 1.5 秒足够接上。
-MAX_PENDING_PCM = 16000 * 2 * 3 // 2
-# 播报中抢话时用户在说话、通道随时可能被 4003 掐断，这段要留够（6 秒）
-MAX_PENDING_ACTIVE_PCM = 16000 * 2 * 6
-# 通道被砍掉重建时，光补推"空窗那几百毫秒"没用：句首在被砍掉的旧连接里，
-# 上游只收到半句尾巴，既不出中间结果也不出终稿。这里留最近 6 秒整段语音，
-# 重建后整段重推，让上游从句子开头重新识别（收到识别结果后清空）。
-MAX_REPLAY_RING_PCM = 16000 * 2 * 6
+# 上行音频只留一份：解码后统一写进环形缓冲，送不送识别通道只由"已推送游标"决定。
+# 打断、断线重连、通道重建、播报挂起都不再各自缓存音频，只把游标往回拨再重推。
+# 留 6 秒：4G 下识别通道重建要几秒，句首在旧连接里，只补空窗等于永远只送半句尾巴。
+UPLINK_KEEP_SECONDS = 6.0
+UPLINK_KEEP_PCM = int(16000 * 2 * UPLINK_KEEP_SECONDS)
 # 一轮对话彻底结束后静默多久收尾（秒）。叫车流程中用户可能要思考/看手机，
 # 期间 ASR 没有新文本，所以留足余量，收尾后仍可用唤醒词重新开始。
 IDLE_END_SECONDS = 20.0
@@ -212,15 +208,18 @@ VAD_SILENCE_SECONDS = 2.0
 EARLY_FINALIZE_QUIET_SECONDS = 0.8
 EARLY_FINALIZE_STABLE_SECONDS = 1.2
 EARLY_FINALIZE_MIN_CHARS = 6
-# 收尾等终稿的时长：中间结果稳定时只需 1.5 秒，拿不到就用中间结果兜底
-FINISH_TIMEOUT_STABLE = 1.5
-FINISH_TIMEOUT_DEFAULT = 3.0
+# 收尾等终稿的时长：中间结果稳定时只需 1 秒。实测星辰在 3 秒窗口里也经常
+# 不给终稿（日志里"未给终稿，用中间结果兜底"），那 3 秒纯属白等——VAD 收尾到
+# 出声的 3~4 秒里有一大半耗在这里，所以压到 1.2 秒，拿不到就直接用中间结果。
+FINISH_TIMEOUT_STABLE = 1.0
+FINISH_TIMEOUT_DEFAULT = 1.2
 # 抢话判定：播报中收到 ASR 文本，且最近 2.5 秒内麦克风确实有声音，才中断播报。
 # 星辰的中间结果比说话晚 1 秒以上，窗口太窄会永远判不中。
-BARGE_IN_VOICE_WINDOW = 2.5
-# 星辰会按标点把一句话拆成多个终稿（"帮我叫个车，从福田。" + "到绿景花园。"），
-# 相邻终稿间隔小于该值视为同一句，合并后只请求一次滴滴
-MERGE_GAP_SECONDS = 1.2
+BARGE_IN_VOICE_WINDOW = 2.5# 星辰会按标点把一句话拆成多个终稿（"帮我叫个车，从福田。" + "到绿景花园。"），
+# 相邻终稿间隔小于该值视为同一句，合并后只请求一次滴滴。
+# 实测一句话被切成 3 轮（第 13/15/16 轮），每轮都"丢弃上一节点未播完的回复"，
+# 用户只能听到半句；窗口从 1.2 秒放宽到 2.2 秒，把碎句收拢再送流程。
+MERGE_GAP_SECONDS = 2.2
 # 合并窗口：等这么久看后面还有没有半句
 MERGE_DELAY_SECONDS = 0.45
 # 上一轮停在追问时，用户回答很短，窗口收到 0.2 秒
@@ -301,14 +300,16 @@ class DeviceSession:
         self.speaking = False
         self.listening = False
         self.pending_replies = 0
-        # ASR 会话建立前收到的音频先缓存，就绪后补推，避免用户开口第一句被丢掉
-        self.pending_pcm = bytearray()
-        # 缓存里最后一帧的时间，用来丢弃过期音频（过期的补推会被当成新回答）
-        self._pending_at = 0.0
-        # 抢话补发保护期：设备本地打断时会先发 abort、紧接着补发播报期攒下的
-        # 最后 1 秒麦克风音频，这批帧会早于 listen start 到达。到这个时间点之前
-        # 不能按“新一轮开始”把 pending 缓存清掉，否则打断时说的话又丢了。
-        self._pending_keep_until = 0.0
+        # 上行音频的唯一缓冲：解码后就写进来，"送不送识别通道"只由已推送游标决定。
+        # 打断、断线重连、通道重建、播报挂起都只是"把游标往回拨再重推"，
+        # 不再为每条分支各存一份缓存（那样每次修好一条分支，另一条还是会漏）。
+        self._uplink = bytearray()
+        self._uplink_end = 0                 # 累计写入字节数（绝对位置）
+        self._uplink_sent = 0                # 已经推给识别通道的绝对位置
+        self._uplink_sent_at = 0.0           # 游标上次推进的时间，用于丢弃过期旧话
+        # 用户这次开口的第一个有声帧（绝对位置）：抢话时把游标拨回这里，
+        # 打断句的首字不会丢，开口前的播报回声也不会被补进去
+        self._voice_onset = -1
         # 叫车的槽位（等选位置/等确认候选/在问出发地/起终点）都在打车技能里，
         # 主控只按技能给的 TurnDecision 执行，这里不再保留业务状态。
         # 同一轮的重复终稿（星辰常把同一句吐两遍，只差几个字）：记下来过滤
@@ -361,9 +362,6 @@ class DeviceSession:
         self._asr_notice_at = 0.0
         # 连续"通道活着却一个字都不吐"的重建次数：够了就告诉用户别干等
         self._asr_rebuild_count = 0
-        # 最近 6 秒上行语音：通道重建后整段重推，避免只送半句尾巴
-        self._replay_ring = bytearray()
-        self._replay_at = 0.0
         # 声纹：本句音频、本会话已确认的身份、注册中的临时状态
         self._utterance_pcm = bytearray()
         self._voiceprint_name = ""
@@ -386,6 +384,8 @@ class DeviceSession:
         # 本轮回复已经下发过的各段文字，用于断线后补播
         self._reply_texts: list[str] = []
         self._replay_text = ""
+        # 方言兜底模型这次会话是否已经问过：问过一次就不再付第二次延迟
+        self._dialect_model_tried = False
         # 连续"智能体没听懂"的次数，用来判断流程是不是已经断了
         self._not_understood_streak = 0
         # 提前解析：中间结果先送一次“只解析、不执行”，终稿指纹一致才复用
@@ -511,44 +511,61 @@ class DeviceSession:
         except Exception:
             logger.warning("Opus 解码失败，丢弃一帧")
             return
-        if self._asr_paused:
-            # 播报期挂起：正常情况下设备不上行，只有回声残留，丢掉就行。
-            # 但如果播报中用户已经开口（抢话），这段话必须留着——星辰常在这时
-            # 以 4003 掐掉通道，等重建后补推，否则打断时说的半句整段丢失，
-            # 表现就是设备停在聆听中、再也没有任何识别结果。
-            if self._vad_speaking or self._utterance_has_speech:
-                self.pending_pcm.extend(pcm)
-                del self.pending_pcm[:-MAX_PENDING_ACTIVE_PCM]
-                self._pending_at = time.monotonic()
-        elif self.asr is not None and not self.asr.is_closed():
-            self.asr.push_pcm(pcm)
-        elif self.listening or time.monotonic() < self._pending_keep_until:
-            # 设备抢话时会先发 abort、再把打断前的预录（1.5 秒）+ 实时音频补发上来，
-            # 这批帧在保护窗口内即使还没有识别通道也要先收下。
-            #
-            # 缓存上限必须分两种情况：原来统一"只留最新 1.5 秒"，而预录本身就有
-            # 1.5 秒，于是每来一帧实时音频就从头删一帧——"确认""取消"的头一两个
-            # 字必然被删掉，正是"打断时第一第二个字没送过去"的原因。
-            # 保护窗口内（以及用户正在说话时）按 6 秒留，保证话头不被挤掉。
-            self.pending_pcm.extend(pcm)
-            active = self._vad_speaking or time.monotonic() < self._pending_keep_until
-            overflow = len(self.pending_pcm) - (
-                MAX_PENDING_ACTIVE_PCM if active else MAX_PENDING_PCM
-            )
-            if overflow > 0:
-                del self.pending_pcm[:overflow]
-            self._pending_at = time.monotonic()
-        # 非播报期的上行语音留一份最近 6 秒：通道被上游掐断/重建后整段重推，
-        # 否则补推的只是空窗那几百毫秒，句首留在旧连接里，上游永远只听到半句。
-        if not self.speaking and self.listening:
-            self._replay_ring.extend(pcm)
-            if len(self._replay_ring) > MAX_REPLAY_RING_PCM:
-                del self._replay_ring[:-MAX_REPLAY_RING_PCM]
-            self._replay_at = time.monotonic()
+        # 上行音频的唯一入口：先记账，再由"已推送游标"决定送不送识别通道。
+        # 播报期只记账不推送，打断/重建/重连都用同一个游标补推——
+        # 各分支不再各写一套缓存，"句首丢一两个字"就不会在别的分支上复发。
+        self._keep_uplink(pcm)
+        if self.listening and not self.speaking and not self._asr_paused:
+            self._flush_uplink()
         self._track_speech(pcm)
         self._last_audio_at = time.monotonic()
         if self.speaking:
             self._speaking_frames += 1
+
+    # ---------------------------------------------------------- 上行音频账本
+    def _keep_uplink(self, pcm: bytes):
+        """把上行音频记进唯一缓冲；不管在播报还是聆听，先记着。"""
+
+        self._uplink.extend(pcm)
+        self._uplink_end += len(pcm)
+        overflow = len(self._uplink) - UPLINK_KEEP_PCM
+        if overflow > 0:
+            del self._uplink[:overflow]
+            # 缓冲裁掉的头已经不可能再补推，游标跟着往前挪
+            self._uplink_sent = max(self._uplink_sent, self._uplink_end - len(self._uplink))
+
+    def _uplink_floor(self) -> int:
+        """缓冲里还留得住的最早绝对位置。"""
+
+        return self._uplink_end - len(self._uplink)
+
+    def _flush_uplink(self) -> int:
+        """把游标之后还没送出的音频推给识别通道，返回这次送出的字节数。"""
+
+        session = self.asr
+        if session is None or session.is_closed():
+            return 0
+        start = max(0, self._uplink_sent - self._uplink_floor())
+        if start >= len(self._uplink):
+            return 0
+        data = bytes(self._uplink[start:])
+        session.push_pcm(data)
+        self._uplink_sent = self._uplink_end
+        self._uplink_sent_at = time.monotonic()
+        return len(data)
+
+    def _rewind_uplink(self, seconds: float):
+        """把游标往回拨：接下来会把这一段重新送一遍（整段重推用）。"""
+
+        self._uplink_sent = max(
+            self._uplink_floor(), self._uplink_end - int(16000 * 2 * seconds)
+        )
+
+    def _drop_stale_uplink(self, limit: float):
+        """通道断了很久才重建：这段旧话不能再当用户的最新回答送进去。"""
+
+        if self._uplink_sent_at and time.monotonic() - self._uplink_sent_at > limit:
+            self._uplink_sent = self._uplink_end
 
     def _track_speech(self, pcm: bytes):
         """按帧能量做简易 VAD：静音满 2 秒结束本句；播报中则判断是否被用户打断。"""
@@ -569,6 +586,14 @@ class DeviceSession:
             # 播报中检测持续语音（AEC 已开启，回声很低）：不等 ASR 文本，
             # 连续 300ms 高能量就判定抢话，否则要等星辰出中间结果，慢 1 秒以上
             self._speak_peak_rms = max(self._speak_peak_rms, rms)
+            # 播报期的上行帧只记账不推送，但用户真开口的位置要记住：
+            # 抢话确认后把游标拨回这里，打断句的首字才不会被"播报期"吃掉
+            if rms >= VAD_RMS_THRESHOLD:
+                if self._voice_onset < 0:
+                    self._voice_onset = self._uplink_end - len(pcm)
+            elif self._voice_onset >= 0 and now - self._last_loud_at > 0.6:
+                # 停口超过 0.6 秒：这次开口已经结束，下一次开口重新记位置
+                self._voice_onset = -1
             if rms >= BARGE_IN_RMS:
                 # 这里只累计帧数，确认是抢话后再由 _barge_in 作废本节点。
                 # 之前在这里就自增 turn_id，一帧回声/噪声就把整段播报判死，
@@ -689,6 +714,15 @@ class DeviceSession:
             self._utterance_finalized = False
             # 抢话后用户还在说：必须恢复推流，否则后面的话全被当成播报期回声丢掉
             self._asr_paused = False
+            # 用户是在播报期开口的，那几帧没有送进识别通道：把游标拨回开口那一刻
+            # 再整段补推。不补的话"啊不是，是白塘…"只剩后半句（实测识别成"白糖董"）
+            onset = self._voice_onset
+            self._voice_onset = -1
+            if onset >= 0:
+                self._uplink_sent = max(self._uplink_floor(), onset)
+                pushed = self._flush_uplink()
+                if pushed:
+                    logger.info("抢话补入句首音频：%.1f 秒", pushed / 32000)
             # 播报这段静默不算“通道无回应”，恢复时把计时起点顺延
             self._asr_active_at = time.monotonic()
         finally:
@@ -755,10 +789,6 @@ class DeviceSession:
         self.listening = True
         self.ended = False
         self.last_activity = time.monotonic()
-        # 设备抢话补发的音频紧跟在 abort 之后到达，可能比这条 listen start 更早，
-        # 已经进了 pending 缓存；保护期内不清，交给识别通道建好后补推。
-        if time.monotonic() >= self._pending_keep_until:
-            self.pending_pcm.clear()
         self.turn_id += 1
         # 用户开口/抢话：恢复推流（播报期挂起过）
         self._asr_paused = False
@@ -908,8 +938,10 @@ class DeviceSession:
         self._vad_speaking = False
         self._utterance_has_speech = False
         self._utterance_finalized = False
-        # 打断后重新开始：历史语音环里是播报前的旧话，别让它被当成新回答重推
-        self._replay_ring.clear()
+        # 打断后重新开始：播报期的回声不该被当成新回答。设备紧接着会自己补发
+        # 打断前 1 秒的预录，所以游标直接推到最新，避免同一段音频说两遍。
+        self._uplink_sent = self._uplink_end
+        self._voice_onset = -1
         # 设备已经停播：恢复推流，紧接着补发的 1 秒预录要能进识别通道
         self._asr_paused = False
         self._asr_active_at = time.monotonic()
@@ -918,10 +950,6 @@ class DeviceSession:
         self.listening = True
         self.ended = False
         self.last_activity = time.monotonic()
-        # 设备紧接着会补发打断前 1 秒的预录音频。保护窗口内既不清 pending 缓存，
-        # 也要把这段音频收下来（哪怕设备还没来得及发 listen start），
-        # 识别通道建好后一起补推，否则用户打断时说的那半句就丢了。
-        self._pending_keep_until = time.monotonic() + 3.0
         # 播报期设备不上行，星辰往往已经把识别通道关掉（播报结束日志里的
         # "通道需重建"就是这一路）。设备又不会再发 listen start，没人来重建，
         # 用户打断说的"可以/是"只会堆在缓存里，永远进不了 ASR——这里自己补建。
@@ -1006,7 +1034,6 @@ class DeviceSession:
             # 通道在正常出字：重建计数归零，重推用的历史语音也没必要留了
             self._asr_rebuild_count = 0
             self._asr_notice_at = 0.0
-            self._replay_ring.clear()
             if self.speaking:
                 logger.info(
                     "播报中收到识别中间结果：%s（距最近有声 %.1fs）",
@@ -1324,7 +1351,6 @@ class DeviceSession:
         # 通道已经给出终稿：重建计数归零，历史语音不必再重推
         self._asr_rebuild_count = 0
         self._asr_notice_at = 0.0
-        self._replay_ring.clear()
         if text and self.speaking and not self._barging:
             # 刚刚已经处理过同一句（星辰把一句话吐两遍终稿，第二遍迟到 1~2 秒）：
             # 那不是抢话，是残句。不忽略的话，每次播报刚开口就被自己上一句掐掉，
@@ -1359,12 +1385,16 @@ class DeviceSession:
         # 只有用户说方言时才换方言音色：判断要用原始识别文本，
         # smart_text 已经被翻成普通话，方言特征词全没了
         raw_for_dialect = getattr(self.asr, "last_raw", "") or text
-        # 规则判不出时才问一次模型（首轮兜底），失败/超时不影响对话
+        # 规则判不出时才问一次模型（首轮兜底），失败/超时不影响对话。
+        # 一次会话最多问一次：模型超时 1 秒且异常时会反复超时（实测同一段对话
+        # 里 23:00/23:02/23:04 各吃 1 秒），重连后 _dialect 被清空又会重来。
         label = await agent_arbitrate.judge(
             raw_for_dialect,
             lang=getattr(self.asr, "last_lang", ""),
             current=self._dialect,
+            allow_model=not self._dialect_model_tried,
         )
+        self._dialect_model_tried = True
         if label and label != self._dialect:
             self._dialect = label
             logger.info("用户说方言：%s，播报换用音色 %s", label, dialect_voice(label))
@@ -1701,7 +1731,7 @@ class DeviceSession:
             sentence_pcm = bytes(self._utterance_pcm)
             self._utterance_pcm.clear()
             if len(sentence_pcm) < 16000:
-                tail = bytes(self._replay_ring[-16000 * 2 * 3:])
+                tail = bytes(self._uplink[-16000 * 2 * 3:])
                 if len(tail) > len(sentence_pcm):
                     sentence_pcm = tail
             if await self._voiceprint_gate(turn, text, sentence_pcm):
@@ -1813,6 +1843,13 @@ class DeviceSession:
                 self._not_understood_streak = 0
                 if not self.abort_event.is_set() and turn == self.turn_id:
                     await self._enqueue_reply(turn, exc.message)
+            except AgentUnavailable as exc:
+                # 技能进程连不上/返回 5xx：播兜底，不按"没听懂"处理，
+                # 否则用户复述一遍也还是同样失败，只会把流程越推越乱。
+                logger.error("技能不可用：%s", exc.message or exc)
+                self._not_understood_streak = 0
+                if not self.abort_event.is_set() and turn == self.turn_id:
+                    await self._enqueue_reply(turn, "这个功能暂时不可用，请稍后再试。")
             except Exception:
                 logger.exception("滴滴打车智能体调用失败")
             finally:
@@ -1963,7 +2000,10 @@ class DeviceSession:
         logger.info("设备断开: device=%s", self.device_id)
         # 播报没播完就断了：把这段文字记下来，重连后补播（4G 掉线无法凭空续上）
         if self.speaking and self._reply_texts:
-            text = "".join(self._reply_texts)
+            # 只补最后 1~2 段：实测断线时积压 7 段，重连后连播成一大段十几秒的
+            # "刚才网络断了，我再说一遍。您是从…出发吗？…您说名称或序号都行："，
+            # 用户既听不清也接不上话。补播只负责把最近一次没说完的话收个尾。
+            text = "".join(self._reply_texts[-2:])
             if text:
                 _INTERRUPTED_SPEECH[self.device_id] = (text, time.monotonic())
                 logger.info("断线时播报未完成，待补播：%s", text[:30])

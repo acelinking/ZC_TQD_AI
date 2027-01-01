@@ -140,6 +140,9 @@ class Config:
 
     # 滴滴打车智能体：POST JSON，返回文本
     AGENT_URL = os.getenv("AGENT_URL", "http://127.0.0.1:8100/v1/chat-messages")
+    # 技能进程协议的服务根地址（/turn /state /reset /speculate /events）。
+    # 默认从 AGENT_URL 推出来，换协议端点不用改 .env。
+    AGENT_BASE = os.getenv("AGENT_BASE", AGENT_URL.rsplit("/v1/", 1)[0])
     AGENT_TOKEN = os.getenv("AGENT_TOKEN", "")
     AGENT_TIMEOUT = _float("AGENT_TIMEOUT", 30.0)
     # 终端设备没有 GPS，由配置注入定位与城市；定位留空则由智能体在对话里追问

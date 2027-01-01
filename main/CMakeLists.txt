@@ -67,7 +67,7 @@ if(CONFIG_BOARD_TYPE_ZHENGCHEN_QUDOU)
 endif()
 if(CONFIG_BOARD_TYPE_QEMU_SIM)
     set(BOARD_TYPE "qemu-sim")
-    set(BUILTIN_TEXT_FONT font_puhui_20_4)
+    set(BUILTIN_TEXT_FONT font_puhui_30_4)
     set(BUILTIN_ICON_FONT font_awesome_20_4)
 endif()
 

@@ -44,13 +44,13 @@ void LcdDisplay::InitializeLcdThemes() {
     auto large_icon_font = std::make_shared<LvglBuiltInFont>(&font_awesome_30_4);
 
     auto light_theme = new LvglTheme("light");
-    light_theme->set_background_color(lv_color_hex(0xFFFFFF));
-    light_theme->set_text_color(lv_color_hex(0x000000));
-    light_theme->set_chat_background_color(lv_color_hex(0xE0E0E0));
+    light_theme->set_background_color(lv_color_hex(0x0000AA));
+    light_theme->set_text_color(lv_color_hex(0xFFD700));
+    light_theme->set_chat_background_color(lv_color_hex(0x0000AA));
     light_theme->set_user_bubble_color(lv_color_hex(0x00FF00));
-    light_theme->set_assistant_bubble_color(lv_color_hex(0xDDDDDD));
-    light_theme->set_system_bubble_color(lv_color_hex(0xFFFFFF));
-    light_theme->set_system_text_color(lv_color_hex(0x000000));
+    light_theme->set_assistant_bubble_color(lv_color_hex(0x0000AA));
+    light_theme->set_system_bubble_color(lv_color_hex(0x0000AA));
+    light_theme->set_system_text_color(lv_color_hex(0xFFD700));
     light_theme->set_border_color(lv_color_hex(0x000000));
     light_theme->set_low_battery_color(lv_color_hex(0x000000));
     light_theme->set_text_font(text_font);
@@ -58,13 +58,13 @@ void LcdDisplay::InitializeLcdThemes() {
     light_theme->set_large_icon_font(large_icon_font);
 
     auto dark_theme = new LvglTheme("dark");
-    dark_theme->set_background_color(lv_color_hex(0x000000));
-    dark_theme->set_text_color(lv_color_hex(0xFFFFFF));
-    dark_theme->set_chat_background_color(lv_color_hex(0x000000));
+    dark_theme->set_background_color(lv_color_hex(0x0000AA));
+    dark_theme->set_text_color(lv_color_hex(0xFFD700));
+    dark_theme->set_chat_background_color(lv_color_hex(0x0000AA));
     dark_theme->set_user_bubble_color(lv_color_hex(0x00FF00));
-    dark_theme->set_assistant_bubble_color(lv_color_hex(0x222222));
-    dark_theme->set_system_bubble_color(lv_color_hex(0x000000));
-    dark_theme->set_system_text_color(lv_color_hex(0xFFFFFF));
+    dark_theme->set_assistant_bubble_color(lv_color_hex(0x0000AA));
+    dark_theme->set_system_bubble_color(lv_color_hex(0x0000AA));
+    dark_theme->set_system_text_color(lv_color_hex(0xFFD700));
     dark_theme->set_border_color(lv_color_hex(0xFFFFFF));
     dark_theme->set_low_battery_color(lv_color_hex(0xFF0000));
     dark_theme->set_text_font(text_font);
@@ -444,6 +444,13 @@ void LcdDisplay::Unlock() {
 void LcdDisplay::SetupUI() {
     DisplayLockGuard lock(this);
     LvglTheme* lvgl_theme = static_cast<LvglTheme*>(current_theme_);
+    // 内置资源 assets/index.json 的 skin 会改配色、字体，这里统一以固件配置为准：
+    // 经典蓝屏底（#0000AA）+ 黄色字 + 内置字体（20 号）
+    lvgl_theme->set_background_color(lv_color_hex(0x0000AA));
+    lvgl_theme->set_chat_background_color(lv_color_hex(0x0000AA));
+    lvgl_theme->set_text_color(lv_color_hex(0xFFD700));
+    lvgl_theme->set_system_text_color(lv_color_hex(0xFFD700));
+    lvgl_theme->set_text_font(std::make_shared<LvglBuiltInFont>(&BUILTIN_TEXT_FONT));
     auto text_font = lvgl_theme->text_font()->font();
     auto icon_font = lvgl_theme->icon_font()->font();
     auto large_icon_font = lvgl_theme->large_icon_font()->font();
@@ -605,29 +612,25 @@ void LcdDisplay::SetupUI() {
     lv_label_set_text(status_label_, Lang::Strings::INITIALIZING);
     lv_obj_align(status_label_, LV_ALIGN_CENTER, 0, 0);
 
+    // 交互文字整屏显示：文字区铺满整个屏幕（背景透明，天蓝底直接透出来）
     bottom_bar_ = lv_obj_create(screen);
-    lv_obj_set_width(bottom_bar_, LV_HOR_RES);
-    lv_obj_set_height(bottom_bar_, LV_SIZE_CONTENT);
-    lv_obj_set_style_min_height(bottom_bar_, 48, 0); // Set minimum height 48
+    lv_obj_set_size(bottom_bar_, LV_HOR_RES, LV_VER_RES);
     lv_obj_set_style_radius(bottom_bar_, 0, 0);
-    lv_obj_set_style_bg_color(bottom_bar_, lvgl_theme->background_color(), 0);
+    lv_obj_set_style_bg_opa(bottom_bar_, LV_OPA_TRANSP, 0);
     lv_obj_set_style_text_color(bottom_bar_, lvgl_theme->text_color(), 0);
-    lv_obj_set_style_pad_top(bottom_bar_, lvgl_theme->spacing(2), 0);
-    lv_obj_set_style_pad_bottom(bottom_bar_, lvgl_theme->spacing(2), 0);
-    lv_obj_set_style_pad_left(bottom_bar_, lvgl_theme->spacing(4), 0);
-    lv_obj_set_style_pad_right(bottom_bar_, lvgl_theme->spacing(4), 0);
+    lv_obj_set_style_pad_all(bottom_bar_, lvgl_theme->spacing(4), 0);
     lv_obj_set_style_border_width(bottom_bar_, 0, 0);
-    lv_obj_align(bottom_bar_, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_align(bottom_bar_, LV_ALIGN_CENTER, 0, 0);
     lv_obj_set_scrollbar_mode(bottom_bar_, LV_SCROLLBAR_MODE_OFF);
 
-    /* chat_message_label_ placed in bottom_bar_ and vertically centered */
+    /* chat_message_label_ 居中铺满整屏，长句自动折行 */
     chat_message_label_ = lv_label_create(bottom_bar_);
     lv_label_set_text(chat_message_label_, "");
-    lv_obj_set_width(chat_message_label_, LV_HOR_RES - lvgl_theme->spacing(8)); // Subtract left and right padding
-    lv_label_set_long_mode(chat_message_label_, LV_LABEL_LONG_WRAP); // Auto wrap mode
-    lv_obj_set_style_text_align(chat_message_label_, LV_TEXT_ALIGN_CENTER, 0); // Center text alignment
+    lv_obj_set_width(chat_message_label_, LV_HOR_RES - lvgl_theme->spacing(8));
+    lv_label_set_long_mode(chat_message_label_, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_align(chat_message_label_, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_color(chat_message_label_, lvgl_theme->text_color(), 0);
-    lv_obj_align(chat_message_label_, LV_ALIGN_CENTER, 0, 0); // Vertically and horizontally centered in bottom_bar_
+    lv_obj_align(chat_message_label_, LV_ALIGN_CENTER, 0, 0);
 
     chat_message_image_ = lv_image_create(bottom_bar_);
     lv_obj_set_size(chat_message_image_, LV_HOR_RES, LV_SIZE_CONTENT);
@@ -699,6 +702,12 @@ void LcdDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {
         if (camera_hint_bar_ != nullptr) {
             lv_obj_add_flag(camera_hint_bar_, LV_OBJ_FLAG_HIDDEN);
         }
+        // 退出半屏图片：文字恢复整屏居中
+        if (chat_message_label_ != nullptr) {
+            auto* lvgl_theme = static_cast<LvglTheme*>(current_theme_);
+            lv_obj_set_width(chat_message_label_, LV_HOR_RES - lvgl_theme->spacing(8));
+            lv_obj_align(chat_message_label_, LV_ALIGN_CENTER, 0, 0);
+        }
         // Restore normal layout (e.g. bottom bar) when leaving preview
         UpdateUILayout();
         preview_image_cached_.reset();
@@ -708,25 +717,42 @@ void LcdDisplay::SetPreviewImage(std::unique_ptr<LvglImage> image) {
     preview_image_cached_ = std::move(image);
     auto img_dsc = preview_image_cached_->image_dsc();
 
+    // 摄像头实时预览仍占满整屏；服务器推送的静态图片只占右半屏，左半屏留给对话文字
+    const bool camera_stream = camera_preview_hint_enabled_;
+    const lv_coord_t preview_w = camera_stream ? LV_HOR_RES : LV_HOR_RES / 2;
+
     lv_image_set_src(preview_image_, img_dsc);
-    lv_obj_set_size(preview_image_, width_, height_);
-    lv_obj_align(preview_image_, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_set_size(preview_image_, preview_w, LV_VER_RES);
+    lv_obj_align(preview_image_, camera_stream ? LV_ALIGN_CENTER : LV_ALIGN_RIGHT_MID, 0, 0);
     if (img_dsc->header.w > 0 && img_dsc->header.h > 0) {
-        lv_coord_t scale_w = (width_ * 256) / img_dsc->header.w;
-        lv_coord_t scale_h = (height_ * 256) / img_dsc->header.h;
-        lv_coord_t scale = (scale_w > scale_h) ? scale_w : scale_h;
+        lv_coord_t scale_w = (preview_w * 256) / img_dsc->header.w;
+        lv_coord_t scale_h = (LV_VER_RES * 256) / img_dsc->header.h;
+        // 摄像头预览铺满裁切；静态图片等比完整显示，避免把车牌等关键内容裁掉
+        lv_coord_t scale = camera_stream ? LV_MAX(scale_w, scale_h) : LV_MIN(scale_w, scale_h);
         lv_image_set_scale(preview_image_, scale);
     }
 
     lv_obj_add_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
     lv_obj_remove_flag(preview_image_, LV_OBJ_FLAG_HIDDEN);
-    // During preview, optionally show camera hint bar
-    // Show hint bar if preview stream is enabled OR if displaying static preview image
     if (bottom_bar_ != nullptr) {
-        lv_obj_add_flag(bottom_bar_, LV_OBJ_FLAG_HIDDEN);
+        if (camera_stream) {
+            lv_obj_add_flag(bottom_bar_, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            // 半屏图片：底部文字栏保留，文字压到左半屏
+            lv_obj_remove_flag(bottom_bar_, LV_OBJ_FLAG_HIDDEN);
+            if (chat_message_label_ != nullptr) {
+                lv_obj_set_width(chat_message_label_, LV_HOR_RES / 2 - 8);
+                lv_obj_align(chat_message_label_, LV_ALIGN_LEFT_MID, 4, 0);
+            }
+            if (chat_message_image_ != nullptr) {
+                lv_obj_add_flag(chat_message_image_, LV_OBJ_FLAG_HIDDEN);
+            }
+        }
     }
-    if (camera_hint_bar_ != nullptr) {
-        // Always show hint bar when displaying preview image (both stream and static image)
+    // 提示条只属于摄像头预览；静态图片右半屏显示时它会挡住内容
+    if (camera_hint_bar_ != nullptr && !camera_stream) {
+        lv_obj_add_flag(camera_hint_bar_, LV_OBJ_FLAG_HIDDEN);
+    } else if (camera_hint_bar_ != nullptr) {
         lv_obj_remove_flag(camera_hint_bar_, LV_OBJ_FLAG_HIDDEN);
         
         // Icon is always shown

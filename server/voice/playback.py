@@ -40,15 +40,20 @@ logger = logging.getLogger(__name__)
 # 用来吸收“星辰合成忽快忽慢”的波动，内存约 0.9MB。
 FRAME_QUEUE_MAX = 300
 # 星辰 TTS 从收到文字到吐出首包音频的最长等待（秒）。合成长度越久首包越晚，
-# 固定 5 秒会把正常但稍慢的整段播报直接丢掉（66 字实测首包就超过 5 秒），
-# 所以按字数放宽：12 秒起，每 20 字加 1 秒，最多 20 秒。
-TTS_FIRST_CHUNK_TIMEOUT = 12.0
-TTS_FIRST_CHUNK_TIMEOUT_MAX = 20.0
+# 但实测首包正常在 0.6~1.5 秒，超过 2.5 秒基本就是这条通道挂了（握手成功却
+# 不出音频），继续干等只会让用户听不到声音：实测有一句等了 13.7 秒、0 帧音频，
+# 用户完全没听到"已下单"那句。所以单通道首包只等 2.5 秒，超时立刻切下一条。
+TTS_FIRST_CHUNK_TIMEOUT = 2.5
+TTS_FIRST_CHUNK_TIMEOUT_MAX = 3.0
 TTS_FIRST_CHUNK_CHARS_PER_SECOND = 20
-# 已经开始出声后，两包音频之间允许的最长间隔（秒），这才代表真的卡死。
-# 星辰偶发卡顿实测约 5 秒（报价长句因此被丢掉半段），放宽到 8 秒续上，
-# 真断连时最多多等 3 秒。
-TTS_CHUNK_TIMEOUT = 8.0
+# 首包总预算（秒）：跨通道累加，超过就直接放弃本段并走兜底提示，
+# 不能因为多条通道各挂一次就把"说完话到出声"拖成十几秒。
+TTS_FIRST_AUDIO_BUDGET = 4.0
+# 已经开始出声后，两包音频之间允许的最长间隔（秒）。星辰偶发卡顿实测约 5 秒，
+# 放宽到 5 秒续上；真断连时最多多等 5 秒。
+TTS_CHUNK_TIMEOUT = 5.0
+# 本段一个字都没合成出来时重试一次；还失败就播这句兜底提示，避免整句静默。
+TTS_FALLBACK_HINT = "网络有点慢，请再说一遍。"
 # 开播前先攒这么多帧（60ms/帧，8 帧约 0.48 秒）。星辰合成实测约 0.95 倍实时，
 # 长句播到尾声会差出 0.7 秒；不预缓冲就会在句子后段断一下。
 # 原来取 15 帧（0.9 秒），实测首帧因此又多等 0.9 秒（距文字下发 1.75 秒才出声）；
@@ -106,7 +111,22 @@ class Speaker:
             try:
                 if not host.abort_event.is_set() and turn == host.turn_id:
                     host._tts_busy = True
-                    await self._synthesize(text, turn)
+                    produced = await self._synthesize(text, turn)
+                    if (
+                        not produced
+                        and turn == host.turn_id
+                        and not host.abort_event.is_set()
+                    ):
+                        # 首包熔断后连接已关，换一条通道再合成一次，多数情况能救回来
+                        logger.warning("本段没有合成出音频，重试一次：%s", text[:20])
+                        produced = await self._synthesize(text, turn, remember=False)
+                    if (
+                        not produced
+                        and turn == host.turn_id
+                        and not host.abort_event.is_set()
+                    ):
+                        # 还失败就播一句短提示：宁可让用户重说，也不能整句静默
+                        await self._speak_fallback(turn)
             except Exception:
                 logger.exception("TTS 播放失败")
                 # 一个字都没合成出来：别让设备停在播报态干等 SPEAK_START_TIMEOUT，
@@ -116,12 +136,22 @@ class Speaker:
                 host._tts_busy = False
                 host.tts_queue.task_done()
 
+    async def _speak_fallback(self, turn: int):
+        """合成彻底失败时的兜底提示，只试一次，不再递归兜底。"""
+        logger.warning("TTS 连续失败，播报兜底提示：%s", TTS_FALLBACK_HINT)
+        try:
+            await self._synthesize(TTS_FALLBACK_HINT, turn, remember=False)
+        except Exception:
+            logger.warning("兜底提示也没合成出来，本次静默", exc_info=True)
+            self.host._speak_started_at = 0.0
+
     async def _tts_stream(self, text: str, voice: str):
-        """给星辰合成加超时熔断：首包 5 秒、包间隔 5 秒，超时即放弃本段。
+        """给星辰合成加超时熔断：单通道首包 2.5 秒、首包总预算 4 秒、包间隔 5 秒。
 
         上游 1002 时请求会挂死而不是报错，不设超时的话网关会一直等，设备端
         表现为“说完话后一直没声音、也不回到聆听”。超时后关掉连接，避免
-        残留音频污染下一句。
+        残留音频污染下一句。首包预算跨通道累加，防止几条通道各挂一次把
+        “说完话到出声”拖成十几秒。
         """
 
         first_timeout = min(
@@ -129,9 +159,24 @@ class Speaker:
             TTS_FIRST_CHUNK_TIMEOUT + len(text) / TTS_FIRST_CHUNK_CHARS_PER_SECOND,
         )
         iterator = self.host.tts.synthesize(text, voice=voice).__aiter__()
+        started = asyncio.get_running_loop().time()
         first = True
         while True:
-            timeout = first_timeout if first else TTS_CHUNK_TIMEOUT
+            if first:
+                left = TTS_FIRST_AUDIO_BUDGET - (
+                    asyncio.get_running_loop().time() - started
+                )
+                if left <= 0.2:
+                    logger.warning(
+                        "TTS 熔断：首包总预算 %.1fs 已用完，放弃本段播报「%s」",
+                        TTS_FIRST_AUDIO_BUDGET,
+                        text[:20],
+                    )
+                    await self.host.tts.close()
+                    return
+                timeout = min(first_timeout, left)
+            else:
+                timeout = TTS_CHUNK_TIMEOUT
             try:
                 pcm = await asyncio.wait_for(iterator.__anext__(), timeout=timeout)
             except StopAsyncIteration:
@@ -148,7 +193,8 @@ class Speaker:
             first = False
             yield pcm
 
-    async def _synthesize(self, text: str, turn: int):
+    async def _synthesize(self, text: str, turn: int, remember: bool = True) -> bool:
+        """合成一段并推帧。返回是否真的产出了音频（False = 整段静默）。"""
         host = self.host
         playback_id = host._playback_id
         elapsed_from = asyncio.get_running_loop().time()
@@ -171,9 +217,10 @@ class Speaker:
         # 音色跟着用户方言走；同一句话换了音色就不能复用上一版音频
         voice = dialect_voice(host._dialect)
         cache_key = (text, voice)
-        # 记下这一轮到底说了什么：4G 断线时如果正播到一半，重连后要补播
-        host._reply_texts.append(text)
-        host._remember_prompt(text)
+        if remember:
+            # 记下这一轮到底说了什么：4G 断线时如果正播到一半，重连后要补播
+            host._reply_texts.append(text)
+            host._remember_prompt(text)
         # 文字立刻下发：屏幕上的即时反馈越早越好。用户看到文字就知道设备在等什么、
         # 可以继续说，不会干等；音频随后按合成进度推。
         await host.frame_queue.put(("text", text, turn, playback_id))
@@ -185,14 +232,14 @@ class Speaker:
         if cached:
             for frame in cached:
                 if stale():
-                    return
+                    return False
                 await host.frame_queue.put(("audio", frame, turn, playback_id))
             seconds = len(cached) * DEVICE_FRAME_MS / 1000.0
             logger.info("复用预合成语音：%d 帧 / %.2fs「%s」", len(cached), seconds, text)
             await host.frame_queue.put(
                 ("end", (len(text), seconds, 0.0, 0, 0.0, 0.0, 0.0), turn, playback_id)
             )
-            return
+            return True
         # 段首段尾各留一小截不立即编码：开头等找到第一个有声样本再起，
         # 结尾等这一句真正结束再淡出。星辰每段自带上百毫秒静音，两段直接
         # 拼接会出现约 0.4 秒的停顿（听感就是播报中间卡一下）。
@@ -260,7 +307,7 @@ class Speaker:
             # 下一次合成会先读到上一句的残留，出现"17 字播 14 秒"这种错位。
             logger.info("播报被打断，关闭当前 TTS 连接以丢弃残留音频")
             await host.tts.close()
-            return
+            return bool(produced)
         data = bytes(tail)
         end = last_loud(data, rate)
         if end is not None:
@@ -276,7 +323,7 @@ class Speaker:
                     host.turn_id,
                     text[:20],
                 )
-                return
+                return bool(produced)
             if not text_sent:
                 await host.frame_queue.put(("text", text, turn, playback_id))
                 text_sent = True
@@ -309,6 +356,7 @@ class Speaker:
                 playback_id,
             )
         )
+        return bool(produced)
 
     async def _send_loop(self):
         """消费者：按帧速把 frame_queue 里的音频匀速推给设备。"""

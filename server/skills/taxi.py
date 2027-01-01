@@ -28,7 +28,14 @@ from gateway.rules import (
 )
 from gateway.text import speakable as _speakable
 
-from .base import NotUnderstood, SkillContext, SkillState, TurnDecision, WatchSpec
+from .base import (
+    BusinessError,
+    NotUnderstood,
+    SkillContext,
+    SkillState,
+    TurnDecision,
+    WatchSpec,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -120,6 +127,9 @@ class TaxiSkill:
         except didi.NotUnderstood as exc:
             # 换成本层异常：编排层和网关不必知道底下是滴滴
             raise NotUnderstood(str(exc)) from exc
+        except didi.AgentError as exc:
+            # 业务原因（预估过期、参数不对）要播给用户，不能当成"没听懂"重问
+            raise BusinessError(exc.message) from exc
         if answer:
             yield answer
 

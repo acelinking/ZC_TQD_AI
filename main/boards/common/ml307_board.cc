@@ -6,6 +6,11 @@
 
 #include <esp_log.h>
 #include <esp_timer.h>
+#include <esp_event.h>
+#include <esp_netif.h>
+#include <esp_wifi.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <font_awesome.h>
 #include <opus_encoder.h>
 
@@ -30,6 +35,9 @@ void Ml307Board::StartNetwork() {
     auto& application = Application::GetInstance();
     auto display = Board::GetInstance().GetDisplay();
     display->SetStatus(Lang::Strings::DETECTING_MODULE);
+
+    // 先扫周边 AP（约 2~3 秒）并释放 Wi-Fi 栈，再探测 4G：两者并行会打坏 lwIP
+    RunWifiScan();
 
     while (true) {
         modem_ = AtModem::Detect(tx_pin_, rx_pin_, dtr_pin_, 921600);
@@ -112,6 +120,8 @@ std::string Ml307Board::GetBoardJson() {
     board_json += "\"iccid\":\"" + modem_->GetIccid() + "\",";
     // 模组 LBS 定位结果（无 radius/descr，OneOs 平台不返回），网关用它预填城市
     board_json += "\"lbs\":" + GetLbsJson() + ",";
+    // 周边 AP 列表，网关优先拿它调腾讯 Wi-Fi 定位，失败才回退上面的 LBS
+    board_json += "\"wifi_scan\":" + GetWifiScanJson() + ",";
     board_json += "\"cereg\":" + modem_->GetRegistrationState().ToString() + "}";
     return board_json;
 }
@@ -188,6 +198,67 @@ std::string Ml307Board::GetLbsJson() {
 
 void Ml307Board::SetPowerSaveMode(bool enabled) {
     // TODO: Implement power save mode for ML307
+}
+
+// 4G 板不上 Wi-Fi，但服务端要用周边 AP（BSSID+信号强度）调腾讯 Wi-Fi 定位，
+// 精度比模组 LBS 高。扫描必须放在 4G 探测之前、串行做完并彻底释放 Wi-Fi 栈：
+// 实测 Wi-Fi 的 init/deinit 与 4G 的 PPP 上号并行会把 lwIP 打坏——OTA（走模组
+// 自己的 HTTP）还能通，但 WebSocket 一直连不上。
+void Ml307Board::RunWifiScan() {
+    std::string json = "[]";
+    esp_netif_init();
+    esp_event_loop_create_default();  // 已存在会返回 ESP_ERR_INVALID_STATE，忽略
+
+    wifi_init_config_t init_config = WIFI_INIT_CONFIG_DEFAULT();
+    // 开机时内部 DMA 内存紧张（默认 3 个静态 rx + 16 个静态 tx 会 malloc 失败），
+    // 压到 2/8：够扫一圈，也不至于把音频那边挤爆。
+    init_config.static_rx_buf_num = 2;
+    init_config.dynamic_rx_buf_num = 4;
+    init_config.static_tx_buf_num = 8;
+    init_config.dynamic_tx_buf_num = 8;
+    if (esp_wifi_init(&init_config) == ESP_OK) {
+        esp_wifi_set_storage(WIFI_STORAGE_RAM);
+        esp_wifi_set_mode(WIFI_MODE_STA);
+        esp_wifi_set_country_code("CN", true);
+        if (esp_wifi_start() == ESP_OK) {
+            wifi_scan_config_t scan_config = {};
+            scan_config.show_hidden = true;
+            if (esp_wifi_scan_start(&scan_config, true) == ESP_OK) {
+                uint16_t count = 20;
+                wifi_ap_record_t records[20] = {};
+                esp_wifi_scan_get_ap_records(&count, records);
+                json = "[";
+                for (uint16_t i = 0; i < count; ++i) {
+                    char item[96];
+                    snprintf(item, sizeof(item),
+                             "%s{\"mac\":\"%02x%02x%02x%02x%02x%02x\",\"rssi\":%d}",
+                             i == 0 ? "" : ",", records[i].bssid[0], records[i].bssid[1],
+                             records[i].bssid[2], records[i].bssid[3], records[i].bssid[4],
+                             records[i].bssid[5], records[i].rssi);
+                    json += item;
+                }
+                json += "]";
+                ESP_LOGI(TAG, "周边 AP：%d 个", count);
+            } else {
+                ESP_LOGW(TAG, "周边 AP 扫描失败");
+            }
+            esp_wifi_stop();
+        } else {
+            ESP_LOGW(TAG, "Wi-Fi 启动失败，跳过周边 AP 扫描");
+        }
+        esp_wifi_deinit();
+    } else {
+        ESP_LOGW(TAG, "Wi-Fi 初始化失败，跳过周边 AP 扫描");
+    }
+
+    std::lock_guard<std::mutex> lock(wifi_scan_mutex_);
+    wifi_scan_json_ = json;
+    wifi_scan_done_ = true;
+}
+
+std::string Ml307Board::GetWifiScanJson() {
+    std::lock_guard<std::mutex> lock(wifi_scan_mutex_);
+    return wifi_scan_json_;
 }
 
 std::string Ml307Board::GetDeviceStatusJson() {

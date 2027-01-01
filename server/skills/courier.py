@@ -25,8 +25,12 @@ logger = logging.getLogger(__name__)
 
 # 流程保留多久：设备掉线重连后还能接着答，别让用户从头说一遍
 FLOW_TTL_SECONDS = 30 * 60
-# 地点最多追问几轮；两轮还说不清就终止，避免无限循环
-MAX_ROUNDS = 2
+# 地点最多追问几轮。方言识别本来就要多给几次机会，几次对不上是系统没听清，
+# 不是用户说错了——拿两三次就替他取消，体验很差，所以放到 4 次再问要不要继续。
+MAX_ROUNDS = 4
+# 设备这一端的地址（送件时的取件处、帮取时的收件处）：离设备这么远的候选基本是
+# 同名不同地，按名字搜出来的"白糖批发部"就是这一类，别拿去让用户选。
+DEVICE_SIDE_MAX_METERS = 3000.0
 
 # 订单状态里出现这些词就算这一单结束了
 _TERMINAL_WORDS = ("已完成", "已取消", "已关闭", "已撤单", "已退回", "已失效")
@@ -35,6 +39,8 @@ _TERMINAL_WORDS = ("已完成", "已取消", "已关闭", "已撤单", "已退�
 _CANCEL_WORDS = ("取消", "不下了", "不用了", "算了", "别下了", "不要了")
 _QUERY_WORDS = ("订单", "到哪", "进度", "骑手", "配送员", "查一下", "查询")
 _RESTART_WORDS = ("重新来", "重来", "重新下单", "再叫一单", "换一单")
+# 被问"还要不要继续说地址"时，这些词就是"继续"
+_CONTINUE_WORDS = ("继续", "再说", "再听", "再试", "好的", "可以", "嗯", "行")
 # 用户纠正"我不是叫车，是跑腿"：这句话要重开跑腿流程，不能当地址去搜
 _RESTART_HINTS = ("不是叫车", "不是打车", "是跑腿不是", "用的是跑腿", "我要跑腿")
 
@@ -48,7 +54,31 @@ _HELP_WORDS = ("帮买", "代买", "帮排队", "帮取号", "帮我跑一趟", 
 # "我这儿/这里"这类指代，用设备定位逆地理成地址
 _HERE_WORDS = ("我这里", "我这儿", "这边", "当前位置", "我现在的位置", "我这儿取")
 
+# 设备在哪一端：说"送出去"时人在取件处，说"帮我取"时人在收件处。
+# 这条区分决定了定位预填的是取件地址还是收件地址，弄反了骑手会跑错方向。
+_PICK_WORDS = (
+    "取件", "取个", "取一下", "取快递", "取回来", "帮我取", "帮取", "代取",
+    "帮我拿", "帮我拿个", "去拿", "拿一下",
+)
+_SEND_WORDS = ("送", "寄", "发到", "拿去", "带过去", "寄件", "跑一趟")
+
+# 楼栋/房号：用户补"20幢502"时并到当前地址里，越具体越不容易送错
+_DETAIL_KEEP = re.compile(
+    r"[0-9一二三四五六七八九十百千零两]+\s*"
+    r"(?:号楼|号院|幢|栋|单元|楼|层|室|户|号)"
+    r"(?:[0-9一二三四五六七八九十百千零两]+室?)?"
+)
+
 _PHONE = re.compile(r"1[3-9]\d{9}")
+# "帮我取个快递""送份文件"这类只有动作没有地名的话，不能当地址去搜
+_INTENT_WORDS = (
+    "帮我", "帮忙", "给我", "麻烦", "劳驾", "送个", "送份", "送件", "取个", "取一下",
+    "快递", "文件", "东西", "包裹", "外卖", "物品", "送", "寄", "取", "拿", "个", "份",
+)
+# 用户改口时前面常带"不对，我在…"，这些词进搜索词会把结果带偏
+_CORRECTION_NOISE = ("不对", "不是", "错了", "我在", "是在", "改成", "改到", "换成")
+# 语气词同样不能进搜索词："啊，是白糖董" 会把地图搜成白糖批发部
+_FILLER_WORDS = ("啊", "哎", "唉", "嗯", "呃", "哦", "呀", "那个")
 _FROM_TO = re.compile(r"从(?P<start>.+?)(?:送到|寄到|发到|到|去)(?P<end>.+)")
 # "帮我送个文件到园区"这种中间夹着物品的说法也要能取到目的地
 _SEND_TO = re.compile(
@@ -85,6 +115,75 @@ def _drop(ctx: SkillContext):
 
 def _clean(text: str) -> str:
     return (text or "").strip().strip("。！？!?，,、 ").replace(" ", "")
+
+
+def _device_slot(text: str) -> str:
+    """这句话里设备在哪一端：to=到达处（帮取东西），from=出发处（送东西出去）。
+
+    说"帮我取个快递"，人在收件处等骑手送过来；说"帮我送个文件到公司"，
+    人就在取件处。没听出方向时返回空串，由调用方保留原来的判断。
+    """
+
+    core = _clean(text)
+    if any(word in core for word in _PICK_WORDS):
+        return "to"
+    if any(word in core for word in _SEND_WORDS):
+        return "from"
+    return ""
+
+
+def _detail_in(text: str) -> str:
+    """"我这儿20幢502"里把楼栋房号抠出来；没有就返回空串。"""
+
+    core = _clean(text)
+    for word in _HERE_WORDS:
+        core = core.replace(word, "")
+    found = [match.group(0) for match in _DETAIL_KEEP.finditer(core)]
+    return "".join(found).replace(" ", "")
+
+
+def _strip_intent(text: str) -> str:
+    """去掉动作词，只留可能的地名；返回空串说明这句话里没有地名。"""
+
+    core = _clean(text)
+    for word in _INTENT_WORDS:
+        core = core.replace(word, "")
+    # "从东沙湖邻里中心取个快递"：剩下的地名前头还挂着介词，进搜索词会搜不到
+    return core.lstrip("从在到去往,，")
+
+
+def _strip_correction(text: str) -> str:
+    """改口时把"不对/我在"这类前缀去掉，别让它们进地图搜索词。"""
+
+    core = _clean(text)
+    for word in _CORRECTION_NOISE:
+        core = core.replace(word, "")
+    for word in _FILLER_WORDS:
+        core = core.replace(word, "")
+    core = core.strip("，,。、 ")
+    return core or _clean(text)
+
+
+def _device_side_only(
+    candidates: list[places.Place], info, flow: dict, slot: str
+) -> list[places.Place]:
+    """设备这一端的地址只留离设备近的候选。
+
+    方言识别常把"白塘景苑"听成"白糖景苑"，按名字搜会搜到几十公里外的
+    "白糖批发部"；用户人就在取件处，三公里外的点位基本是同名不同地，
+    列出来只会让他更糊涂。一个近的都没有就当作没听清，重问一次。
+    """
+
+    if not candidates or info is None or not info.has_coord:
+        return candidates
+    if flow.get("device_slot") != slot:
+        return candidates
+    near_ones = [
+        item
+        for item in candidates
+        if places.distance(info.lng, info.lat, item) <= DEVICE_SIDE_MAX_METERS
+    ]
+    return near_ones
 
 
 def _yes(text: str) -> bool:
@@ -156,6 +255,14 @@ class CourierSkill:
         flow = _flow(ctx)
         stage = str(flow.get("stage") or "from")
 
+        # 还没定任何地址时，按这句话判断设备在哪一端：
+        # "帮我送个文件到X"→人在取件处（from），"帮我取个快递"→人在收件处（to）。
+        if not flow.get("from_place") and not flow.get("to_place"):
+            hint = _device_slot(text)
+            if hint:
+                flow["device_slot"] = hint
+        flow.setdefault("device_slot", "from")
+
         # 指令优先：取消 / 重来 / 在途查询，任何时候说了都算
         if any(word in raw for word in _CANCEL_WORDS):
             async for piece in self._cancel(ctx, flow):
@@ -166,10 +273,10 @@ class CourierSkill:
         ):
             _drop(ctx)
             flow = _flow(ctx)
+            flow["device_slot"] = _device_slot(text) or "from"
             yield "好的，重新来。"
-            question = "要从哪儿取件？"
-            flow["prompt"] = question
-            yield question
+            async for piece in self._ask_slot(ctx, flow, "from"):
+                yield piece
             return
         if stage == "ordered":
             if any(word in raw for word in _QUERY_WORDS):
@@ -187,6 +294,31 @@ class CourierSkill:
             else:
                 _drop(ctx)
                 yield "好的，这一单先不下。需要的话再说重新下单。"
+            return
+
+        # 上一轮问的是"还要不要继续说这个地址"：回答了继续就把这一端重新问一遍
+        if stage == "continue":
+            slot = str(flow.get("continue_slot") or "from")
+            if any(word in raw for word in _NO_WORDS) or any(
+                word in raw for word in _CANCEL_WORDS
+            ):
+                _drop(ctx)
+                yield "好的，这次先不喊了，需要的时候再说一声。"
+                return
+            flow.pop("continue_slot", None)
+            flow["stage"] = slot
+            keyword = _strip_intent(raw)
+            # 用户直接说了地址（而不是"继续"）：当作回答处理，别再问一遍
+            if keyword and not any(word in raw for word in _CONTINUE_WORDS):
+                async for piece in self._resolve(ctx, flow, slot, keyword):
+                    yield piece
+                # 还是没对上：留在"要不要继续"这一问上，别把计数和阶段清掉
+                if not flow.get(f"{slot}_place"):
+                    flow["stage"] = "continue"
+                    flow["continue_slot"] = slot
+                return
+            async for piece in self._ask_slot(ctx, flow, slot):
+                yield piece
             return
 
         # 候选确认阶段：用户的回答优先按"选第几个/是/不是"解释
@@ -226,7 +358,9 @@ class CourierSkill:
             flow.setdefault("note", _clean(text))
 
         if raw and not flow.get("from_place") and flow.get("from_keyword") is None:
-            flow["from_keyword"] = raw
+            # 只有动作没有地名（"帮我取个快递"）：这一句是意图不是地址，别拿去搜
+            if _strip_intent(raw):
+                flow["from_keyword"] = raw
         elif raw and flow.get("from_place") and not flow.get("to_place"):
             if flow.get("to_keyword") is None:
                 flow["to_keyword"] = raw
@@ -247,16 +381,12 @@ class CourierSkill:
                 return
 
         if not flow.get("from_place"):
-            question = "要从哪儿取件？"
-            flow["stage"] = "from"
-            flow["prompt"] = question
-            yield question
+            async for piece in self._ask_slot(ctx, flow, "from"):
+                yield piece
             return
         if not flow.get("to_place"):
-            question = "要送到哪儿？"
-            flow["stage"] = "to"
-            flow["prompt"] = question
-            yield question
+            async for piece in self._ask_slot(ctx, flow, "to"):
+                yield piece
             return
 
         phone = flow.get("phone") or Config.UUPT_RECEIVER_PHONE.strip()
@@ -272,6 +402,71 @@ class CourierSkill:
             yield piece
 
     # ------------------------------------------------------------ 地点确认
+    async def _device_points(self, ctx: SkillContext, flow: dict) -> list[places.Place]:
+        """设备所在地的具体点位（楼栋/门优先），同一单只算一次。"""
+
+        cached = flow.get("device_points")
+        if cached is not None:
+            return [places.Place.from_dict(item) for item in cached]
+        info = geo.get(ctx.device_id) if ctx.device_id else None
+        points: list[places.Place] = []
+        if info is not None and info.has_coord:
+            points = await places.precise(info.lng, info.lat, _city_of(ctx, flow))
+            logger.info(
+                "设备定位点位：%s",
+                "、".join(item.label for item in points) or "无",
+            )
+        flow["device_points"] = [item.as_dict() for item in points]
+        return points
+
+    async def _ask_slot(self, ctx: SkillContext, flow: dict, slot: str):
+        """问缺的那个地址。要问的正是设备所在那一端时，先用定位猜一个再确认。
+
+        跑腿的取件地址必须能指到楼和门，光有街道名骑手到了还得打电话问，
+        所以这里直接把 WiFi/LBS 定位换算成最近的具体点位请用户确认一次。
+        """
+
+        if flow.get("device_slot") == slot and not flow.get("prefill_done"):
+            flow["prefill_done"] = True
+            points = await self._device_points(ctx, flow)
+            if points:
+                best = points[0]
+                flow["pending"] = {
+                    "slot": slot,
+                    "candidates": [best.as_dict()],
+                    "auto": True,
+                }
+                flow["stage"] = "confirm"
+                if slot == "from":
+                    question = f"你现在是在{best.label}这儿吧？就从这儿取件？"
+                else:
+                    question = f"是送到{best.label}，对吗？"
+                flow["prompt"] = question
+                yield question
+                return
+        label = "取件地址" if slot == "from" else "收件地址"
+        question = "要从哪儿取件？" if slot == "from" else "要送到哪儿？"
+        flow["stage"] = slot
+        flow["prompt"] = question
+        logger.info("没拿到设备定位，直接问%s", label)
+        yield question
+
+    async def _ask_continue(self, ctx: SkillContext, flow: dict, slot: str):
+        """试了几次都没对上：问用户要不要继续，别替他把单子取消掉。
+
+        对不上是系统没听清（方言、打断、噪声），不是用户说错了；
+        一句"这次先不下了"会把责任甩给用户，所以改成商量。
+        """
+
+        flow["stage"] = "continue"
+        flow["continue_slot"] = slot
+        flow["miss"] = 0
+        flow["round"] = 0
+        label = "取件地址" if slot == "from" else "收件地址"
+        question = f"{label}我还没对上，要再说一次吗？说“继续”我就再听一遍。"
+        flow["prompt"] = question
+        yield question
+
     async def _resolve(self, ctx: SkillContext, flow: dict, slot: str, keyword: str):
         """把一个地名换成确定点位；不确定就装进 pending 追问用户。"""
 
@@ -299,25 +494,31 @@ class CourierSkill:
             return
 
         if any(keyword.startswith(word) for word in _HERE_WORDS) or keyword in _HERE_WORDS:
-            found = await places.reverse(info.lng, info.lat) if info and info.has_coord else None
-            if found is None:
+            # 用户说"就我这儿"：直接把定位换成最具体的点位（楼栋/门优先），
+            # 不再只回一条街名——骑手拿街名到了还得再问具体在哪栋。
+            candidates = await self._device_points(ctx, flow)
+            if not candidates:
                 flow["stage"] = slot
                 question = "定位没拿到，请直接说地址，比如小区名加几幢。"
                 flow["prompt"] = question
                 yield question
                 return
-            candidates = [found]
+            detail = _detail_in(keyword)
+            if detail:
+                # "我这儿20幢502"：楼栋房号跟着点位一起带上
+                candidates = [places.with_detail(candidates[0], detail)] + candidates[1:]
         else:
             candidates = await places.search(keyword, city, near)
+            candidates = _device_side_only(candidates, info, flow, slot)
 
         if not candidates:
             flow["miss"] = int(flow.get("miss") or 0) + 1
             if flow["miss"] > MAX_ROUNDS:
-                _drop(ctx)
-                yield f"{keyword}一直没找到，这次先不下了。"
+                async for piece in self._ask_continue(ctx, flow, slot):
+                    yield piece
                 return
             flow["stage"] = slot
-            question = f"没查到{keyword}，能说得具体点吗，比如小区名加几幢。"
+            question = f"没听清{keyword}，能再说一次吗？比如小区名加几幢。"
             flow["prompt"] = question
             yield question
             return
@@ -341,6 +542,19 @@ class CourierSkill:
             flow["stage"] = "to" if slot == "from" else "phone"
             yield f"{label}是{exact.label}。"
             return
+
+        # 口述地址统一走 places.resolve：够像的直接认（同音字、楼栋写法），
+        # 模糊区交给共用的 LLM 消歧，判不出再走下面原来的列候选流程
+        if not places.is_vague(keyword):
+            chosen, _ask = await places.resolve(
+                keyword, candidates, last_question=str(flow.get("prompt") or "")
+            )
+            if chosen is not None:
+                flow[f"{slot}_place"] = chosen.as_dict()
+                flow["city"] = flow.get("city") or chosen.city
+                flow["stage"] = "to" if slot == "from" else "phone"
+                yield f"{label}是{chosen.label}。"
+                return
 
         if len(candidates) == 1 and not places.is_vague(keyword):
             chosen = candidates[0]
@@ -379,8 +593,12 @@ class CourierSkill:
             return
 
         choice = _option(raw)
+        detail = _detail_in(raw) if pending.get("auto") else ""
         chosen: places.Place | None = None
-        if choice and choice.isdigit() and 1 <= int(choice) <= len(candidates):
+        if detail and len(candidates) == 1 and not choice and not raw.startswith("不"):
+            # 回答的是楼栋/房号（"20幢502"）：并到设备定位的点位上，越具体越好
+            chosen = places.with_detail(candidates[0], detail)
+        elif choice and choice.isdigit() and 1 <= int(choice) <= len(candidates):
             chosen = candidates[int(choice) - 1]
         elif _yes(raw) and len(candidates) == 1:
             chosen = candidates[0]
@@ -389,10 +607,12 @@ class CourierSkill:
             flow["round"] = int(flow.get("round") or 0) + 1
             flow.pop("pending", None)
             if flow["round"] > MAX_ROUNDS + 1:
-                _drop(ctx)
-                yield "地点一直没说清，这次先不下了。"
+                async for piece in self._ask_continue(ctx, flow, slot):
+                    yield piece
                 return
-            async for piece in self._resolve(ctx, flow, slot, raw):
+            async for piece in self._resolve(
+                ctx, flow, slot, _strip_correction(raw)
+            ):
                 yield piece
             # 改口后直接钉到了点位：接着问下一项，不再重复回读
             resolved = flow.get(f"{slot}_place")
@@ -423,10 +643,9 @@ class CourierSkill:
             yield f"好的，{label}是{chosen.label}。"
 
         if not flow.get("to_place"):
-            question = "要送到哪儿？"
-            flow["stage"] = "to"
-            flow["prompt"] = question
-            yield question
+            # 收货这一端如果正是设备所在地（帮取场景），照样先用定位猜一个
+            async for piece in self._ask_slot(ctx, flow, "to"):
+                yield piece
             return
         if not flow.get("phone") and not Config.UUPT_RECEIVER_PHONE.strip():
             question = "收件人手机号是多少？"

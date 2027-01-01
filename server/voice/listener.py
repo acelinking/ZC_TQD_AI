@@ -48,6 +48,8 @@ ASR_NOTICE_COOLDOWN = 60.0
 PENDING_REPLAY_MAX_AGE_SECONDS = 3.0
 # 用户还在说话、通道却被上游掐断时，这段音频是"正在说的话"，补推期限放宽
 PENDING_REPLAY_ACTIVE_MAX_AGE_SECONDS = 8.0
+# 自愈重建（通道活着却一个字不吐）时整段重推多久的上行语音
+UPLINK_REPLAY_SECONDS = 6.0
 
 
 def _channel_name(channel: dict, index: int) -> str:
@@ -85,6 +87,8 @@ class Listener:
         if host.asr is None:
             return
         host._asr_paused = True
+        # 新一段播报开始：这次开口的起点重新记，上一轮的位置已经没用
+        host._voice_onset = -1
         logger.info("播报开始，挂起识别通道（不关连接，播完继续用）")
 
     async def open(self, replay_recent: bool = False):
@@ -163,37 +167,21 @@ class Listener:
                     await session.close()
                     return
                 host.asr = session
-                # 把会话建立期间缓存的音频补进去。
-                # 但缓存音频如果已经过期（通道重试期间攒的旧话），补推进去会被
-                # 当成用户的最新回答：实测 16.7 秒前的"苏州"被当成出发地，
-                # 滴滴据此搜出"苏州站"当起点。过期的直接丢掉。
-                if replay_recent and host._replay_ring:
-                    # 自愈重建：用户这几秒说的话整段重推，让上游从句子开头重新识别
-                    logger.info(
-                        "重建补推最近 %.1f 秒整段语音（空窗缓存 %.1f 秒已并入）",
-                        len(host._replay_ring) / 32000,
-                        len(host.pending_pcm) / 32000,
-                    )
-                    session.push_pcm(bytes(host._replay_ring))
-                    host.pending_pcm.clear()
-                elif host.pending_pcm:
-                    age = time.monotonic() - host._pending_at
-                    # 用户话说到一半、通道被 4003 掐断重建的：这段是他正在说的话，
-                    # 放宽期限也要补推；说完的话才按 3 秒上限丢，避免旧话被当成新回答
+                # 补推只有一件事：把游标之后还没送出的上行音频再送一遍。
+                # 重建（通道活着却不吐字）整段重推；否则按"旧话过期"规则丢弃，
+                # 避免十几秒前的旧句子被当成用户的最新回答。
+                if replay_recent:
+                    host._rewind_uplink(UPLINK_REPLAY_SECONDS)
+                else:
                     limit = (
                         PENDING_REPLAY_ACTIVE_MAX_AGE_SECONDS
                         if host._utterance_has_speech and not host._utterance_finalized
                         else PENDING_REPLAY_MAX_AGE_SECONDS
                     )
-                    if age > limit:
-                        logger.info("补推跳过：缓存音频已过期 %.1f 秒", age)
-                        host.pending_pcm.clear()
-                    else:
-                        logger.info(
-                            "补推识别通道缓存音频：%.1f 秒", len(host.pending_pcm) / 32000
-                        )
-                        session.push_pcm(bytes(host.pending_pcm))
-                        host.pending_pcm.clear()
+                    host._drop_stale_uplink(limit)
+                pushed = host._flush_uplink()
+                if pushed:
+                    logger.info("补推识别通道缓存音频：%.1f 秒", pushed / 32000)
                 host._asr_fail_rounds = 0
                 host._asr_notice_at = 0.0
                 host._asr_retry_at = 0.0
@@ -251,8 +239,9 @@ class Listener:
     async def stop(self):
         host = self.host
         host.listening = False
-        # 停止聆听：历史语音环不再有用途，留着只会被下一次重建误重推
-        host._replay_ring.clear()
+        # 停止聆听：缓冲里的历史语音不再有用途，游标推到最新，
+        # 下一次重建不会把旧话当成新回答重推
+        host._uplink_sent = host._uplink_end
         if host.asr is not None:
             session = host.asr
             host.asr = None

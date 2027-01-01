@@ -70,15 +70,20 @@ async def _ask_model(text: str) -> str:
     return _normalize(answer)
 
 
-async def judge(text: str, lang: str = "", current: str = "") -> str:
+async def judge(text: str, lang: str = "", current: str = "", allow_model: bool = True) -> str:
     """返回方言标签；空串表示"没判出来"，由调用方沿用上一轮。
 
     text 必须是 ASR 的原始文本（raw_text）：smart_text 已经翻成普通话，
     方言特征词全被抹掉，用它判定永远判不出来。
+
+    allow_model=False 时只跑规则、不问模型：调用方用它保证一次会话里
+    最多只付一次模型延迟（实测超时 1 秒，且每次重连都会重来一遍）。
     """
     label = detect_rules(text, lang)
     if label:
         return label
+    if not allow_model:
+        return ""
     value = (text or "").strip()
     if current or len(value) < MIN_MODEL_CHARS:
         return ""

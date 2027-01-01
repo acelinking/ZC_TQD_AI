@@ -1,9 +1,9 @@
-"""滴滴打车智能体客户端：对接 Dify 风格 /v1/chat-messages 接口。"""
+"""滴滴打车技能客户端：走技能进程协议（/turn /state /reset /speculate /events）。"""
 
+import asyncio
 import json
 import logging
 import re
-from urllib.parse import urlsplit
 
 import httpx
 
@@ -143,25 +143,21 @@ def _inputs(device_id: str = "") -> dict:
 
 
 async def _post(
-    query: str, user: str, conversation_id: str, intent_fp: str = ""
+    query: str, user: str, session_id: str, intent_fp: str = ""
 ) -> dict:
-    inputs = _inputs(user)
-    # 带指纹只是告诉滴滴“这句我已经提前解析过”，它自己还会再校验一次
-    if intent_fp:
-        inputs["intent_fingerprint"] = intent_fp
+    """走技能进程协议：POST /turn，返回 {speech, state, conversation_id}。"""
+
     payload = {
-        "query": query,
-        "inputs": inputs,
-        "response_mode": "blocking",
-        "conversation_id": conversation_id,
-        "user": user,
+        "text": query,
+        "session_id": session_id,
+        "device_id": user,
+        # 带指纹只是告诉滴滴"这句我已经提前解析过"，它自己还会再校验一次
+        "intent_fp": intent_fp,
+        "inputs": _inputs(user),
     }
     response = await _client.post(
-        Config.AGENT_URL, json=payload, headers=_headers()
+        f"{Config.AGENT_BASE}/turn", json=payload, headers=_headers()
     )
-    if response.status_code == 404:
-        # 滴滴侧会话已过期（服务重启或超时），需要新建会话
-        raise LookupError("滴滴侧会话不存在")
     response.raise_for_status()
     return response.json()
 
@@ -261,13 +257,8 @@ def _business_message(body: str) -> str:
 async def _ask_once(text: str, user: str, session_id: str, intent_fp: str) -> dict:
     """发一次请求，把 400 按业务码分成三类抛出去。"""
 
-    conversation_id = _conversations.get(session_id, "")
     try:
-        try:
-            return await _post(text, user, conversation_id, intent_fp)
-        except LookupError:
-            _conversations.pop(session_id, None)
-            return await _post(text, user, "", intent_fp)
+        return await _post(text, user, session_id, intent_fp)
     except httpx.HTTPStatusError as exc:
         status = exc.response.status_code
         body = exc.response.text[:300]
@@ -278,8 +269,10 @@ async def _ask_once(text: str, user: str, session_id: str, intent_fp: str) -> di
         # 不能一律重问上一句——预估过期重问发单，用户重复说也没用。
         if "-32021" in body or ("预估" in body and "过期" in body):
             raise EstimateExpired("预估结果已过期") from exc
-        if "未能识别" in body:
+        if "未能识别" in body or '"not_understood"' in body:
             raise NotUnderstood("智能体未能识别操作意图") from exc
+        if '"unavailable"' in body:
+            raise AgentError(FAIL_REPLY) from exc
         raise AgentError(f"叫车服务出错：{_business_message(body)}") from exc
 
 
@@ -313,7 +306,7 @@ async def ask(text: str, device_id: str, session_id: str, intent_fp: str = "") -
     if new_id:
         _conversations[session_id] = new_id
 
-    didi = (data.get("metadata") or {}).get("didi") or {}
+    didi = data.get("state") or {}
     _states[session_id] = didi
     logger.info(
         "滴滴智能体: 阶段=%s 待输入=%s 订单=%s 状态=%s",
@@ -323,7 +316,7 @@ async def ask(text: str, device_id: str, session_id: str, intent_fp: str = "") -
         didi.get("status"),
     )
 
-    answer = _clean(data.get("answer") or "")
+    answer = _clean(data.get("speech") or "")
     return answer or FAIL_REPLY
 
 
@@ -334,32 +327,26 @@ async def speculate(text: str, device_id: str, session_id: str) -> dict | None:
     """
     if Config.AGENT_MOCK or Config.AGENT_MODE == "llm":
         return None
-    conversation_id = _conversations.get(session_id, "")
-    if not conversation_id:
-        # 首轮还没有会话，预解析会让滴滴白建一个会话（还会丢掉订单上下文）
-        return None
-    inputs = _inputs()
-    inputs["speculative"] = True
     payload = {
-        "query": text,
-        "inputs": inputs,
-        "response_mode": "blocking",
-        "conversation_id": conversation_id,
-        "user": device_id or "device",
+        "text": text,
+        "session_id": session_id,
+        "device_id": device_id or "device",
+        "inputs": _inputs(device_id),
     }
     try:
-        response = await _client.post(Config.AGENT_URL, json=payload, headers=_headers())
+        response = await _client.post(
+            f"{Config.AGENT_BASE}/speculate", json=payload, headers=_headers()
+        )
         response.raise_for_status()
         data = response.json()
     except Exception:
         logger.info("提前解析请求失败：%s", text)
         return None
     # 刻意不更新 _states：预解析不带流程状态，写进去会把上一轮的状态冲掉
-    didi = (data.get("metadata") or {}).get("didi") or {}
-    fingerprint = (didi.get("intent_fp") or "").strip()
+    fingerprint = (data.get("intent_fp") or "").strip()
     if not fingerprint:
         return None
-    return {"intent_fp": fingerprint, "action": didi.get("action")}
+    return {"intent_fp": fingerprint, "action": data.get("action")}
 
 
 def conversation_id_of(session_id: str) -> str:
@@ -368,11 +355,9 @@ def conversation_id_of(session_id: str) -> str:
 
 
 def _events_url(conversation_id: str, user: str, since: int) -> str:
-    parts = urlsplit(Config.AGENT_URL)
-    base = f"{parts.scheme}://{parts.netloc}"
     return (
-        f"{base}/v1/conversations/{conversation_id}/events"
-        f"?user={user}&since={int(since)}"
+        f"{Config.AGENT_BASE}/events"
+        f"?conversation_id={conversation_id}&device_id={user}&since={int(since)}"
     )
 
 
@@ -411,6 +396,23 @@ def last_state(session_id: str) -> dict:
 def reset(session_id: str):
     _conversations.pop(session_id, None)
     _states.pop(session_id, None)
+    # 顺手通知滴滴进程丢掉这个流程（换话题后不该再拿上一单的起终点）；
+    # 没有事件循环时只清本地，服务端 2 小时会自己过期。
+    try:
+        asyncio.get_running_loop().create_task(_remote_reset(session_id))
+    except RuntimeError:
+        pass
+
+
+async def _remote_reset(session_id: str) -> None:
+    try:
+        await _client.post(
+            f"{Config.AGENT_BASE}/reset",
+            json={"session_id": session_id},
+            headers=_headers(),
+        )
+    except Exception:
+        logger.info("通知滴滴重置流程失败：%s", session_id)
 
 
 def awaiting_input(session_id: str) -> bool:

@@ -230,11 +230,12 @@ bool Assets::Apply() {
             cJSON* background_color = cJSON_GetObjectItem(light_skin, "background_color");
             cJSON* background_image = cJSON_GetObjectItem(light_skin, "background_image");
             if (cJSON_IsString(text_color)) {
-                light_theme->set_text_color(LvglTheme::ParseColor(text_color->valuestring));
+                // 以固件配色为准：不再让内置资源覆盖文字颜色
+                ESP_LOGI(TAG, "忽略 skin 文字颜色配置：%s", text_color->valuestring);
             }
             if (cJSON_IsString(background_color)) {
-                light_theme->set_background_color(LvglTheme::ParseColor(background_color->valuestring));
-                light_theme->set_chat_background_color(LvglTheme::ParseColor(background_color->valuestring));
+                // 以固件配色为准：不再让内置资源把背景改回白色
+                ESP_LOGI(TAG, "忽略 skin 背景颜色配置：%s", background_color->valuestring);
             }
             if (cJSON_IsString(background_image)) {
                 if (!GetAssetData(background_image->valuestring, ptr, size)) {
@@ -251,11 +252,10 @@ bool Assets::Apply() {
             cJSON* background_color = cJSON_GetObjectItem(dark_skin, "background_color");
             cJSON* background_image = cJSON_GetObjectItem(dark_skin, "background_image");
             if (cJSON_IsString(text_color)) {
-                dark_theme->set_text_color(LvglTheme::ParseColor(text_color->valuestring));
+                ESP_LOGI(TAG, "忽略 dark skin 文字颜色配置：%s", text_color->valuestring);
             }
             if (cJSON_IsString(background_color)) {
-                dark_theme->set_background_color(LvglTheme::ParseColor(background_color->valuestring));
-                dark_theme->set_chat_background_color(LvglTheme::ParseColor(background_color->valuestring));
+                ESP_LOGI(TAG, "忽略 dark skin 背景颜色配置：%s", background_color->valuestring);
             }
             if (cJSON_IsString(background_image)) {
                 if (!GetAssetData(background_image->valuestring, ptr, size)) {

@@ -41,6 +41,10 @@ static constexpr int kBargeInTickIntervalUs = 60000;
 // 5 秒没有有效语音就按"说完了"处理：发 listen stop 回待命。
 static constexpr int kSimplexListenTimeoutMs = 5000;
 static constexpr int kSimplexListenTickIntervalUs = 500000;
+// 播报看门狗：解码队列空了这么久还没有新音频，就认为服务端这一段的收尾
+// （end_session）丢了——4G 半开连接时下发不报错、设备却收不到，屏幕会一直
+// 卡在“说话”，用户以为还在播。到点自己回待机。
+static constexpr int kSpeakingIdleTimeoutMs = 6000;
 
 static const char* const STATE_STRINGS[] = {
     "unknown",
@@ -142,7 +146,10 @@ Application::Application() {
     esp_timer_create_args_t listen_timeout_timer_args = {
         .callback = [](void* arg) {
             Application* app = (Application*)arg;
-            app->Schedule([app]() { app->CheckListenTimeout(); });
+            app->Schedule([app]() {
+                app->CheckListenTimeout();
+                app->CheckSpeakingTimeout();
+            });
         },
         .arg = this,
         .dispatch_method = ESP_TIMER_TASK,
@@ -989,11 +996,36 @@ void Application::CheckListenTimeout() {
     });
 }
 
+void Application::CheckSpeakingTimeout() {
+    static constexpr auto kNone = std::chrono::steady_clock::time_point{};
+    if (device_state_ != kDeviceStateSpeaking) {
+        speaking_idle_since_ = kNone;
+        return;
+    }
+    if (!audio_service_.IsPlaybackIdle()) {
+        // 还在播/还有货：正常，重新计时
+        speaking_idle_since_ = kNone;
+        return;
+    }
+    auto now = std::chrono::steady_clock::now();
+    if (speaking_idle_since_ == kNone) {
+        speaking_idle_since_ = now;
+        return;
+    }
+    if (now - speaking_idle_since_ < std::chrono::milliseconds(kSpeakingIdleTimeoutMs)) {
+        return;
+    }
+    // 播报队列空了一大截还没新音频：服务端这一段的 end_session 多半丢在半开
+    // 的 4G 连接里了（下发不报错、设备收不到）。自己回待机，别卡在“说话”。
+    ESP_LOGW(TAG, "播报队列空了 %d 秒仍无新音频，自动回待机", kSpeakingIdleTimeoutMs / 1000);
+    speaking_idle_since_ = kNone;
+    SetDeviceState(kDeviceStateIdle);
+}
+
 void Application::SetListeningMode(ListeningMode mode) {
     listening_mode_ = mode;
     SetDeviceState(kDeviceStateListening);
 }
-
 void Application::SetDeviceState(DeviceState state) {
     if (device_state_ == state) {
         return;
