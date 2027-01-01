@@ -379,7 +379,7 @@ async def scenario(volume: int, gain: float, route: tuple[str, str]) -> None:
             origin_at = time.monotonic()
             origin_tries += 1
 
-    await speak("小美同学", "唤醒")
+    await speak("你好百应", "唤醒")
     await asyncio.sleep(4)
     await say("dest", f"打车到{destination}", "叫车：目的地")
 

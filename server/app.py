@@ -203,6 +203,10 @@ def _voiceprint_store() -> VoiceprintStore:
 VOICE_CONFIRM_FRAMES = 3
 VAD_HANGOVER_SECONDS = 0.4
 VAD_SILENCE_SECONDS = 2.0
+# 说了话却一个字都没识别出来时，从开口算起最多等这么久就强制收尾。
+# 星辰 ASR 挂死时既不吐中间结果也不吐终稿，而原来的逻辑把"没有未发送文本"
+# 当成"已经出过终稿"，于是永远不收尾——实测卡了 45 秒以上，设备一直停在聆听。
+NO_ASR_TEXT_GRACE_SECONDS = 3.0
 # 中间结果已经稳定时不必等满 2 秒静音。实测「我从苏州工业园区管委会出发」：
 # 说完后 2.1 秒才判静音、再等 2.7 秒终稿，而中间结果在说完 0.35 秒后就已完整。
 EARLY_FINALIZE_QUIET_SECONDS = 0.8
@@ -338,6 +342,8 @@ class DeviceSession:
         self._finalizing = False
         self._vad_ignore_until = 0.0
         self._utterance_peak = 0.0
+        # 这一句开口的时刻，用来兜住"ASR 一个字都不吐"的卡死
+        self._utterance_started_at = 0.0
         self._last_loud_at = 0.0
         # 最近一次中间结果的时间，用来判断“文本已稳定，可以提前收尾”
         self._partial_at = 0.0
@@ -622,6 +628,7 @@ class DeviceSession:
                 # 报价回复被当成上一节点直接丢弃，一句都不播，设备就干等。
                 self.turn_id += 1
                 logger.info("检测到说话（RMS %.0f），进入第 %s 轮", rms, self.turn_id)
+                self._utterance_started_at = now
             self._vad_speaking = True
             self._vad_last_voice = now
             if not self._utterance_has_speech:
@@ -675,6 +682,14 @@ class DeviceSession:
             # 星辰会按语义断句（res_status=3），这里只在它没断干净时补一刀。
             # 每次停顿都强制收尾会重建会话（实测 5.9 秒空窗）并把句子切成碎片。
             if self.asr is not None and self.asr.has_unemitted():
+                asyncio.create_task(self._finalize_utterance())
+            elif now - self._utterance_started_at >= NO_ASR_TEXT_GRACE_SECONDS:
+                # 说了话却一个字都没吐出来（ASR 挂死/通道刚重建）：
+                # 不能再当成"已经出过终稿"干等，否则这一轮永远收不了尾
+                logger.warning(
+                    "VAD：静音 %.1fs 但 ASR 未吐出任何文字，强制收尾",
+                    now - self._vad_last_voice,
+                )
                 asyncio.create_task(self._finalize_utterance())
             else:
                 logger.debug("静音 %.1fs，星辰已出终稿，保持会话不重建", VAD_SILENCE_SECONDS)

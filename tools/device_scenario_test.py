@@ -339,7 +339,7 @@ def main() -> None:
     os.makedirs(OUT_DIR, exist_ok=True)
     stamp = time.strftime("%H%M%S")
     lines = {
-        "wake": "小美同学",
+        "wake": "你好百应",
         "call": f"帮我叫个车从{origin}到{destination}",
     }
     files = {}
@@ -419,11 +419,11 @@ def main() -> None:
 
     try:
         # 唤醒成功的判据：新连接 / 设备开始聆听 / 设备听出唤醒词，任一命中都算
-        WAKE_HIT = r"(设备已连接|设备开始聆听|本句识别结果.*(小美|同学))"
+        WAKE_HIT = r"(设备已连接|设备开始聆听|本句识别结果.*(百应|百英|百音))"
         connected = False
         for attempt in range(3):
             for _ in range(2):
-                speak("wake", f"唤醒词 小美同学（第 {attempt + 1} 轮）")
+                speak("wake", f"唤醒词 你好百应（第 {attempt + 1} 轮）")
                 time.sleep(0.6)
             if log.wait(WAKE_HIT, timeout=12):
                 connected = True
@@ -431,7 +431,7 @@ def main() -> None:
             print("  这次没唤醒，重试", flush=True)
         if not connected:
             # 自动唤醒叫不醒时给人工兜底：请人对设备说一句唤醒词，脚本继续往下跑
-            print("自动唤醒没成功，请对着设备说一句「小美同学」，等你 60 秒……", flush=True)
+            print("自动唤醒没成功，请对着设备说一句「你好百应」，等你 60 秒……", flush=True)
             if log.wait(WAKE_HIT, timeout=60):
                 connected = True
         if not connected:

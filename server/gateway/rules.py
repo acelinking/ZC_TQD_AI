@@ -29,8 +29,9 @@ EXIT_WORDS = {
     "exit", "excite", "quit", "bye", "byebye", "goodbye",
 }
 # 唤醒词本身只是“叫我起来”，不该被当成叫车需求送去智能体（否则会播报“没听清”）
+# 设备侧 WakeNet 已换成「你好百应」，小美同学留着兼容以后可能会换回来
 WAKE_WORDS = {
-    "小美同学", "小美", "你好小智", "小智", "你好小美",
+    "你好百应", "百应", "小美同学", "小美", "你好小智", "小智", "你好小美",
     "阿拉丁", "阿拉丁神灯", "阿拉灯",
 }
 
@@ -48,6 +49,8 @@ def looks_like_wake(text: str) -> bool:
     if text in WAKE_WORDS:
         return True
     if "阿拉" in text and len(text) <= 6:
+        return True
+    if text.startswith("你好百") and len(text) <= 6:
         return True
     return len(text) <= 6 and text.startswith("小") and "同学" in text
 
