@@ -177,6 +177,10 @@ class Config:
     # 订单城市与默认收件人电话：留空则在对话里追问
     UUPT_CITY = os.getenv("UUPT_CITY", "")
     UUPT_RECEIVER_PHONE = os.getenv("UUPT_RECEIVER_PHONE", "")
+    # 跑腿技能进程（skills/courier/service.py）：布局与滴滴一致，
+    # 网关只按 /turn /state /reset /events 说话，槽位状态机在那个进程里
+    COURIER_URL = os.getenv("COURIER_URL", "http://127.0.0.1:8101")
+    COURIER_TIMEOUT = _float("COURIER_TIMEOUT", 20.0)
     # 顺丰快递物流查询：GET {url}/query?waybill=
     SF_EXPRESS_API_URL = os.getenv("SF_EXPRESS_API_URL", "")
     SF_EXPRESS_KEY = os.getenv("SF_EXPRESS_KEY", "")

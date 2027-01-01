@@ -19,7 +19,7 @@ from config import Config
 from gateway.rules import is_affirmative as _affirm
 from gateway.rules import option_index as _option
 
-from .base import SkillContext, SkillState, WatchSpec
+from ..base import SkillContext, SkillState, WatchSpec
 
 logger = logging.getLogger(__name__)
 
