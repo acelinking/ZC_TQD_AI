@@ -10,6 +10,7 @@ from .base import (
 )
 from .courier import CourierSkill
 from .express import ExpressSkill
+from .marketplace import MarketplaceSkill
 from .music import MusicSkill
 from .qa import KnowledgeSkill
 from .taxi import TaxiSkill
@@ -27,6 +28,7 @@ _SKILLS = {
         CourierSkill(),
         TravelSkill(),
         TrainSkill(),
+        MarketplaceSkill(),
         MusicSkill(),
         KnowledgeSkill(),
     )
